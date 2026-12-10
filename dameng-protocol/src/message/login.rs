@@ -6,6 +6,8 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::error::Result;
+use crate::frame::FRAME_HEADER_SIZE;
+use crate::message::isolation::IsolationLevel;
 
 /// Client->Server LOGIN message (type 1).
 ///
@@ -82,6 +84,41 @@ impl LoginMessage {
         buf.put_u8(0);
 
         buf
+    }
+
+    /// Encode to a complete frame (header + payload).
+    ///
+    /// The LOGIN message carries session attributes in the frame header's
+    /// reserved area (offsets 20-63), matching the official Go driver
+    /// (dm8/zq.go login builder):
+    /// - offset 20: client type (i32 LE)
+    /// - offset 24: isolation level (i32 LE) — **must not be 0**: DM treats
+    ///   Read Uncommitted (0) sessions as read-only, so any INSERT/UPDATE/DDL
+    ///   fails with error -6506 "试图在只读事务中修改数据".
+    /// - offset 28: locale (i32 LE)
+    /// - offset 32: session read-only flag (byte)
+    pub fn encode_frame(&self, challenge: &[u8], iso_level: IsolationLevel) -> Vec<u8> {
+        let payload = self.encode_payload(challenge);
+        let mut frame = vec![0u8; FRAME_HEADER_SIZE];
+
+        // Offset 0: handle (u32 LE) = 0
+        frame[4] = crate::message::LOGIN;
+        frame[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+
+        // Offset 24: isolation level (i32 LE) in the reserved area
+        frame[24..28].copy_from_slice(&iso_level.to_protocol_value().to_le_bytes());
+        // Offset 32: session read-only flag = 0 (read-write)
+        frame[32] = 0;
+
+        // XOR checksum over bytes 0-18 at offset 19
+        let mut cs: u8 = 0;
+        for i in 0..19 {
+            cs ^= frame[i];
+        }
+        frame[19] = cs;
+
+        frame.extend_from_slice(&payload);
+        frame
     }
 }
 
@@ -293,5 +330,37 @@ mod tests {
         assert_eq!(i32::from_le_bytes([payload[10], payload[11], payload[12], payload[13]]), 6);
         // Separator at offset 20
         assert_eq!(&payload[20..24], &[0u8; 4]);
+    }
+
+    #[test]
+    fn test_login_encode_frame_isolation_level() {
+        // The isolation level must land at header offset 24 (i32 LE).
+        // Level 0 (Read Uncommitted) makes DM sessions read-only -> DML fails
+        // with -6506, so the login frame must carry the client's level.
+        let login = LoginMessage::new("SYSDBA", "SYSDBA", "localhost");
+        let frame = login.encode_frame(&[], IsolationLevel::ReadCommitted);
+
+        assert_eq!(frame[4], crate::message::LOGIN);
+        let body_len = i32::from_le_bytes([frame[6], frame[7], frame[8], frame[9]]);
+        assert_eq!(body_len as usize, frame.len() - FRAME_HEADER_SIZE);
+        let level = i32::from_le_bytes([frame[24], frame[25], frame[26], frame[27]]);
+        assert_eq!(level, 1); // ReadCommitted
+        assert_eq!(frame[32], 0); // session read-write flag
+
+        // Checksum over bytes 0-18 must validate at offset 19
+        let mut cs: u8 = 0;
+        for b in &frame[0..19] {
+            cs ^= b;
+        }
+        assert_eq!(cs, frame[19]);
+
+        let serializable = login.encode_frame(&[], IsolationLevel::Serializable);
+        let level = i32::from_le_bytes([
+            serializable[24],
+            serializable[25],
+            serializable[26],
+            serializable[27],
+        ]);
+        assert_eq!(level, 3);
     }
 }

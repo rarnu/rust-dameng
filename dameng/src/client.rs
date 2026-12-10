@@ -391,8 +391,7 @@ impl Client {
     /// Send login credentials to the server.
     fn send_login(&mut self, username: &str, password: &str) -> Result<()> {
         let login = LoginMessage::new(username, password, &self.host);
-        let payload = login.encode_payload(&self.challenge);
-        let frame_data = build_message(LOGIN, 0, &payload);
+        let frame_data = login.encode_frame(&self.challenge, self.isolation_level);
         self.write_all(&frame_data)?;
         Ok(())
     }
