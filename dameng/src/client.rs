@@ -248,6 +248,43 @@ pub struct Client {
     pub new_lob_flag: bool,
 }
 
+/// Build a DM EXEC(5) frame with the execution options in the header
+/// parameter area (bytes 20..63), matching the packet-capture-verified
+/// layout used by dm-pure: without these opts the server misreads the
+/// session as a read-only transaction (-6506) and long statements can be
+/// re-executed (-6602).
+fn build_exec_frame_with_opts(
+    handle: u32,
+    auto_commit: bool,
+    has_result_set: bool,
+    sql: &str,
+) -> Vec<u8> {
+    let mut opts = [0u8; 44];
+    opts[0] = if auto_commit { 1 } else { 0 }; // autoCommit
+    opts[1] = 1; // 直接执行（参数已文本替换）
+    opts[3] = 1; // exec flag
+    opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
+    // isBdtaRS 保持 0：本部署（DM8 8.1.3.62）下置 1 会触发
+    // 重复执行/唯一约束误报（-6602），与 dm-pure 的抓包结论相反，
+    // 说明该标志语义与服务器版本相关，保守关闭。
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0); // null terminator
+
+    let mut buf = vec![0u8; 64 + body.len()];
+    buf[0..4].copy_from_slice(&handle.to_le_bytes());
+    buf[4..6].copy_from_slice(&5u16.to_le_bytes()); // EXEC
+    buf[6..10].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    // retcode(10..14) = 0, reserved(14..20) = 0
+    buf[20..64].copy_from_slice(&opts);
+    let mut xor = 0u8;
+    for &b in &buf[..19] {
+        xor ^= b;
+    }
+    buf[19] = xor;
+    buf[64..].copy_from_slice(&body);
+    buf
+}
+
 impl Client {
     /// Create a new client for the given host and port.
     pub fn new(host: &str, port: u16) -> Self {
@@ -663,12 +700,13 @@ impl Client {
             self.write_all(&ready_frame.encode())?;
             self.read_message()?;
 
-            let exec = ExecMessage::new(sql, 0);
-            self.write_all(&build_message(
-                OPTIMIZED_PREPARE_EXEC,
-                0,
-                &exec.encode_payload(),
-            ))?;
+            let frame_bytes = build_exec_frame_with_opts(
+                self.handle,
+                self.auto_commit,
+                has_result_set,
+                sql,
+            );
+            self.write_all(&frame_bytes)?;
 
             let rs = match self.read_exec_response(has_result_set) {
                 Ok(r) => r,
@@ -691,10 +729,16 @@ impl Client {
         // DM 8.1.3.62 does NOT support OPE(91) with embedded params or BIND_EXEC2
         // inline data — substitute values into SQL text and use the OPE(91) no-params path.
         let substituted = Self::substitute_params(sql, params);
+        println!("[DEBUG substituted sql len={}] {}", substituted.len(), substituted);
         self.write_all(&Frame::new(READY, 0, 0).encode())?;
         self.read_message()?;
-        let exec = ExecMessage::new(&substituted, 0);
-        self.write_all(&build_message(OPTIMIZED_PREPARE_EXEC, 0, &exec.encode_payload()))?;
+        let frame_bytes = build_exec_frame_with_opts(
+            self.handle,
+            self.auto_commit,
+            has_result_set,
+            &substituted,
+        );
+        self.write_all(&frame_bytes)?;
         let rs = self.read_exec_response(has_result_set)?;
         if self.auto_commit && !has_result_set {
             self.do_commit()?;
