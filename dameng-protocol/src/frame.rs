@@ -44,6 +44,9 @@ pub struct Frame {
     /// Server encoding from header offset 28 (int32 LE).
     /// Used in STARTUP_RESPONSE. 0=GB18030, 1=UTF-8, 2=EUC-KR.
     pub server_encoding: u8,
+    /// Raw reserved area bytes 20-63 — per-message parameters (execRetInfo
+    /// for result responses, exec options for requests).
+    pub header_area: [u8; 44],
 }
 
 impl Frame {
@@ -58,6 +61,7 @@ impl Frame {
             compress_flag: 0,
             update_count: 0,
             server_encoding: 0,
+            header_area: [0; 44],
         }
     }
 
@@ -95,16 +99,29 @@ impl Frame {
         // Need to read from the raw buffer before advancing. buf currently has
         // cursor at byte 20 (after consuming 20 bytes).
         // Bytes [4..12] of the remaining 44-byte reserved area = absolute offset 24.
-        let update_count = if buf.remaining() >= 12 {
+        let mut area = [0u8; 44];
+        if buf.remaining() >= 44 {
+            area.copy_from_slice(&buf.chunk()[..44]);
+        }
+
+        // update_count is meaningful only on result frames (ACK/EXEC_RESPONSE);
+        // the same byte range carries other parameters on other messages.
+        let is_result_frame = msg_type == crate::message::ACK
+            || msg_type == crate::message::EXEC_RESPONSE
+            || msg_type == 160;
+        let update_count = if is_result_frame && buf.remaining() >= 12 {
             let raw = &buf.chunk()[4..12]; // offset 24-31 in absolute header
             u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]])
         } else {
             0
         };
-        // Server encoding at header offset 28 (int32 LE)
-        let server_encoding = if buf.remaining() >= 12 {
-            let raw = &buf.chunk()[8..12]; // offset 28-31 in absolute header
-            u8::from_le_bytes([raw[0]])
+        // Server encoding lives at header offset 28 on STARTUP/LOGIN responses
+        // only (overlaps update_count elsewhere).
+        let server_encoding = if (msg_type == crate::message::STARTUP_RESPONSE
+            || msg_type == crate::message::LOGIN_RESPONSE)
+            && buf.remaining() >= 12
+        {
+            buf.chunk()[8]
         } else {
             0
         };
@@ -121,6 +138,7 @@ impl Frame {
             compress_flag,
             update_count,
             server_encoding,
+            header_area: area,
         })
     }
 

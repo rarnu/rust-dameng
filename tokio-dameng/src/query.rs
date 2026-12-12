@@ -40,7 +40,7 @@ impl<'a> Query<'a> {
             dameng_types::DmValue::Int(i) => {
                 self.params.push(dameng_protocol::message::BindParam {
                     type_name: "INT".to_string(),
-                    type_code: 4,
+                    type_code: 7,
                     precision: 0,
                     scale: 0,
                     direction: dameng_protocol::message::ParameterDirection::Input,
@@ -70,7 +70,7 @@ impl<'a> Query<'a> {
             dameng_types::DmValue::Null => {
                 self.params.push(dameng_protocol::message::BindParam {
                     type_name: "INT".to_string(),
-                    type_code: 4,
+                    type_code: 7,
                     precision: 0,
                     scale: 0,
                     direction: dameng_protocol::message::ParameterDirection::Input,
@@ -237,6 +237,7 @@ impl RowExt for Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dameng_types::encoding::ServerEncoding;
 
     #[test]
     fn test_query_new() {
@@ -263,7 +264,7 @@ mod tests {
         let columns = vec![
             dameng_protocol::Column {
                 name: "ID".to_string(),
-                type_code: 4,
+                type_code: 7,
                 type_name: "INT".to_string(),
                 precision: 0, scale: 0, nullable: false,
                 display_size: 0,
@@ -273,7 +274,7 @@ mod tests {
             },
             dameng_protocol::Column {
                 name: "NAME".to_string(),
-                type_code: 3,
+                type_code: 2, // wire VARCHAR
                 type_name: "VARCHAR".to_string(),
                 precision: 0, scale: 0, nullable: false,
                 display_size: 0,
@@ -282,10 +283,7 @@ mod tests {
                 lob_tab_id: 0, lob_col_id: 0,
             },
         ];
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![1, 0, 0, 0]), Some(b"Alice".to_vec())],
-        };
+        let row = Row::new(vec![Some(vec![1, 0, 0, 0]), Some(b"Alice".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         let (id, name) = row.try_get_i32_str(&columns).unwrap();
         assert_eq!(id, 1);
         assert_eq!(name, "Alice");

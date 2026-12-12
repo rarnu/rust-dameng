@@ -1,132 +1,183 @@
-//! EXEC_RESPONSE (type 0 / 187) - Statement execution results.
+//! EXEC/ACK response parsing — official DM wire model (dm8/zq.go).
 //!
-//! Format verified against DM 8.1.3.62 live traffic.
-//! Used for both EXEC (type 5) and OPTIMIZED_PREPARE_EXEC (type 91) responses.
-//!
-//! === FIXED HEADER (16 bytes) ===
-//!   0  u32  sub_type (2 for V$VERSION, 7 for SELECT, etc.)
-//!   4  u32  flags (usually 4)
-//!   8  u32  reserved (0)
-//!  12  u32  row_count_in_response
-//!
-//! === FIRST COLUMN HEADER (16 bytes, offset 16) ===
-//!  16  u32  col_type (type code for first column)
-//!  20  u16  nullable
-//!  22  u16  col_count (total number of columns)
-//!  24  u16  col_name_len (length of first column name)
-//!  26  u16  type_name_len
-//!  28  u16  table_name_len
-//!  30  u16  schema_name_len
-//!
-//! === COLUMN VARIABLE DATA ===
-//! First column strings (explicit lengths from header fields):
-//!   col_name (col_name_len bytes)
-//!   type_name (type_name_len bytes)
-//!   table_name (table_name_len bytes, if > 0)
-//!   schema_name (schema_name_len bytes, if > 0)
-//!   null_terminator (1 byte, 0x00)
-//!
-//! For each subsequent column N (N > 1):
-//!   Between-columns metadata (12 bytes): nullable_flags(u32) + precision(u32) + reserved(u32)
-//!   Column N header (19 bytes):
-//!     col_type(u32) + nullable(u16) + display(u16) + reserved(u8) + col_index(u8)
-//!     + col_name_len(u16) + type_name_len(u16) + table_name_len(u16) + schema_name_len(u16) + padding(u8)
-//!   Column N strings:
-//!     padding(u8) + col_name + type_name + table_name + schema_name + terminator(u8)
-//!
-//! === OPE INLINE ROW DATA (for OPTIMIZED_PREPARE_EXEC type 91) ===
-//! After all column metadata, rows are embedded inline:
-//!   u8  row_size_marker (total bytes for this row including marker)
-//!   u8  flags
-//!   u32 rec_id
-//!   u32 padding (0)
-//!   For each column: u16 col_offset_from_marker
-//!   For each column: u16 value_size + value_size bytes of data
+//! The server's execution result carries its parameters in the 64-byte frame
+//! header's reserved area (bytes 20-63, "execRetInfo", zq.go:1223-1268):
+//! ```text
+//!   20  u16  ret_sql_type (160/162 = SELECT, 157/158/159 = batch DML, ...)
+//!   22  u16  col_count
+//!   24  i64  update_count (affected rows for DML)
+//!   32  u16  out_params
+//!   34  u8   rs_updatable
+//!   35  u16  row_count (rows in this response)
+//!   39  i32  print_len
+//!   SELECT (160/162):
+//!   43  u8   rs_bdta (2 = BDTA rowset)
+//!   44  u16  sentinel (0xFFFF)
+//!   46  5B   reserved            -> 51
+//!   else:
+//!   43  i64  row_id              -> 51
+//!   51  i32  exec_id
+//!   55  i32  rs_cache_offset
+//!   59  u8   flags (bit0 = per-row update counts)
+//!   60  i32  trx_status
+//! ```
+//! The payload holds, in order: column metadata — one uniform 32-byte header
+//! per column (zq.go:1396-1460) — then rows (zq.go:1474-1519):
+//! ```text
+//! per row:  2B skipped (size + flags), rec_id i64, offsets table 2*cols,
+//!           per column: u16 len; 0xFFFE = NULL, 0xFFFF = off-row
+//!           (u32 len + data), 0 = empty value, else len bytes of data
+//! ```
+//! Column cell values are interpreted by the column's WIRE type code
+//! (dm8/zzn.go): DATETIME cells are packed bit fields (h.go dmdtDecodeFast),
+//! DECIMAL cells carry sign/exponent/digit-pairs (o.go decodeDecimal), and
+//! BLOB/CLOB cells are NBLOB-headed ([flag u8][id i64][len i32][data] when
+//! in-row).
 
-use crate::error::Result;
-use dameng_types::encoding::{ServerEncoding, decode_from_server};
+use std::sync::Arc;
 
-/// LOB_LOCATOR size: DM returns a 16-byte locator for large CLOB/BLOB values.
-/// When the value size exceeds 2048 bytes, DM returns a locator instead of inline data.
-/// The client must use LOBREAD/FETCH operations to retrieve the actual content.
-pub const LOB_LOCATOR_SIZE: usize = 16;
-
-/// Maximum inline data size before DM uses LOB_LOCATOR.
-pub const LOB_LOCATOR_THRESHOLD: usize = 2048;
-
-/// Check if the given raw data is a LOB_LOCATOR (16 bytes) for the specified column type.
-/// DM uses LOB_LOCATOR for CLOB/BLOB values larger than 2048 bytes.
-pub fn is_lob_locator(data: &[u8], col_type_code: i32) -> bool {
-    let is_lob_type = matches!(col_type_code, 13 | 14); // BLOB=13, CLOB=14
-    is_lob_type && data.len() == LOB_LOCATOR_SIZE
-}
-
-/// Check if the given raw data is an NBLOB_HEAD structure for the specified column type.
-/// DM returns NBLOB_HEAD for ALL CLOB/BLOB values (both inline and out-of-row).
-/// - in_row=0x01: inline data follows the header (13 bytes header + data)
-/// - in_row=0x02: out-of-row LOB (25+ bytes header, needs LOBREAD protocol)
-pub fn is_lob_head(data: &[u8], col_type_code: i32) -> bool {
-    let is_lob_type = matches!(col_type_code, 13 | 14);
-    is_lob_type && data.len() >= 13
-}
-
-
+use crate::error::{Error, Result};
+use dameng_types::encoding::{decode_from_server, ServerEncoding};
 use dameng_types::{DmValue, DmValueType};
 
-/// Derive type_code from type_name string.
-/// The column header type_code field (offset 16) is unreliable on DM 8.1 — it
-/// often returns 4 (INT) for all types. type_name is the authoritative source.
-fn type_name_to_code(name: &str) -> i32 {
-    let upper = name.to_uppercase();
-    // Check timezone variants first (longer match before shorter)
-    if upper.contains("TIMESTAMP WITH TIME ZONE") || upper.contains("DATETIME WITH TIME ZONE")
-        || upper.contains("DATETIME2_TZ") {
-        12 // TIMESTAMP_TZ maps to TIMESTAMP (12)
-    } else if upper.contains("TIME WITH TIME ZONE") {
-        11 // TIME_TZ maps to TIME (11)
-    } else if upper.contains("INTERVAL DAY") || upper.contains("INTERVAL_DS")
-        || upper.contains("NUMTODSINTERVAL") {
-        15 // INTERVAL_DT
-    } else if upper.contains("INTERVAL YEAR") || upper.contains("INTERVAL_YM")
-        || upper.contains("NUMTOYMINTERVAL") {
-        15 // INTERVAL_YM
-    } else {
-        match upper.as_str() {
-            "BIT" | "BOOLEAN" => 1,
-            "TINYINT" => 2,
-            "VARCHAR" | "CHAR" | "BANNECHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" => 3,
-            "INT" | "INTEGER" | "NUMBER" => 4,
-            "BIGINT" | "LONG" => 5,
-            "SMALLINT" => 6,
-            "FLOAT" => 7,
-            "DOUBLE" | "DOUBLE PRECISION" => 8,
-            "DECIMAL" | "NUMERIC" => 9,
-            "DATE" => 10,
-            "TIME" => 11,
-            "TIMESTAMP" | "DATETIME" | "DATETIME2" => 12,
-            "BLOB" | "RAW" | "LONG RAW" => 13,
-            "CLOB" | "NCLOB" | "TEXT" => 14,
-            "INTERVAL" => 15,
-            "BINARY" | "VARBINARY" => 17,
-            "ROWID" => 18,
-            "XMLTYPE" => 14, // XML stored as CLOB-like
-            _ => 0,
+
+/// Decode a server error message: UTF-8 first, then the session encoding
+/// (GB18030 etc.). Shared by sync and async clients.
+pub fn decode_error_msg(server_encoding: ServerEncoding, bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    decode_from_server(server_encoding, bytes)
+}
+
+/// Wire type codes (dm8/zzn.go:64-146). These are the authoritative values
+/// carried in the column header `colType` field and in BIND descriptors.
+pub mod code {
+    pub const CHAR: i32 = 0;
+    pub const VARCHAR2: i32 = 1;
+    pub const VARCHAR: i32 = 2;
+    pub const BIT: i32 = 3;
+    pub const TINYINT: i32 = 5;
+    pub const SMALLINT: i32 = 6;
+    pub const INT: i32 = 7;
+    pub const BIGINT: i32 = 8;
+    pub const DECIMAL: i32 = 9;
+    pub const REAL: i32 = 10;
+    pub const DOUBLE: i32 = 11;
+    pub const BLOB: i32 = 12;
+    pub const BOOLEAN: i32 = 13;
+    pub const DATE: i32 = 14;
+    pub const TIME: i32 = 15;
+    pub const DATETIME: i32 = 16;
+    pub const BINARY: i32 = 17;
+    pub const VARBINARY: i32 = 18;
+    pub const CLOB: i32 = 19;
+    pub const INTERVAL_YM: i32 = 20;
+    pub const INTERVAL_DT: i32 = 21;
+    pub const TIME_TZ: i32 = 22;
+    pub const DATETIME_TZ: i32 = 23;
+    pub const XDEC_INT32: i32 = 24;
+    pub const XDEC_INT64: i32 = 25;
+    pub const DATETIME2: i32 = 26;
+    pub const DATETIME2_TZ: i32 = 27;
+    pub const NULL: i32 = 28;
+}
+
+/// retSqlType values that carry a result set (zq.go:1290-1302).
+pub const RET_SQL_SELECT_OPE: u16 = 160; // Dm_build_110 = 127 + 33
+pub const RET_SQL_SELECT: u16 = 162; // Dm_build_111 = 127 + 35
+
+const LOCAL_DATETIME_SCALE_MASK: i32 = 0x1000;
+const ORACLE_DATE_SCALE_MASK: i32 = 0x2000;
+const ORACLE_FLOAT_SCALE_MASK: i32 = 0x81;
+
+pub const NULL_MARKER: u16 = 0xFFFE; // Dm_build_60 (zq.go:1496-1505)
+pub const OFFROW_MARKER: u16 = 0xFFFF; // Dm_build_65
+
+const NBLOB_HEAD_IN_ROW: u8 = 0x01; // LOB_IN_ROW (zn.go/k.go)
+
+// ---------------------------------------------------------------------------
+// execRetInfo
+// ---------------------------------------------------------------------------
+
+/// Execution result parameters, read from the frame header's reserved area
+/// (bytes 20-63 of the 64-byte frame header).
+#[derive(Debug, Clone, Default)]
+pub struct ExecRetInfo {
+    pub ret_sql_type: u16,
+    pub col_count: u16,
+    pub update_count: i64,
+    pub row_count: u16,
+    pub rs_bdta: bool,
+    /// Header @43 (non-SELECT branch): rowid of the affected row — the
+    /// auto-increment/identity value when update_count == 1 (dm_build_334).
+    pub row_id: i64,
+    /// Header @59: bit0 = per-row update counts follow, bit1 = lastInsertId
+    /// list follows in the payload (dm_build_334).
+    pub flags: u8,
+    /// Payload-parsed lastInsertId (MsgVersion<8 servers with flags bit1).
+    pub last_insert_id: i64,
+    /// OUT-parameter count from header @32 (zq.go dm_build_298).
+    pub out_params_count: u16,
+    /// OUT-parameter values parsed from the payload tail (header @32 count,
+    /// zq.go:1357-1392 dm_build_303) — mapped to the statement's OUT/INOUT
+    /// slots by the client.
+    pub out_params: Vec<Option<Vec<u8>>>,
+    pub trx_status: i32,
+}
+
+impl ExecRetInfo {
+    /// Parse from the 44 reserved bytes of a frame header (`frame[20..64]`).
+    pub fn parse(area: &[u8]) -> Result<Self> {
+        if area.len() < 44 {
+            return Err(Error::Incomplete);
         }
+        let ret_sql_type = u16::from_le_bytes([area[0], area[1]]);
+        let col_count = u16::from_le_bytes([area[2], area[3]]);
+        let update_count = i64::from_le_bytes(area[4..12].try_into().unwrap());
+        let row_count = u16::from_le_bytes([area[15], area[16]]);
+        let is_select = ret_sql_type == RET_SQL_SELECT_OPE || ret_sql_type == RET_SQL_SELECT;
+        let rs_bdta = is_select && area[23] == 2; // Dm_build_123
+        let row_id = if is_select {
+            0
+        } else {
+            i64::from_le_bytes(area[23..31].try_into().unwrap()) // @43
+        };
+        let flags = area[39]; // @59
+        let out_params_count = u16::from_le_bytes([area[12], area[13]]); // @32
+        let trx_status = i32::from_le_bytes(area[40..44].try_into().unwrap());
+        Ok(Self {
+            ret_sql_type,
+            col_count,
+            update_count,
+            row_count,
+            rs_bdta,
+            row_id,
+            flags,
+            last_insert_id: 0,
+            out_params_count,
+            out_params: Vec::new(),
+            trx_status,
+        })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Column / Row
+// ---------------------------------------------------------------------------
 
 /// Column metadata from a query result.
 #[derive(Debug, Clone)]
 pub struct Column {
     /// Column name.
     pub name: String,
-    /// DM type code.
+    /// DM wire type code (dm8/zzn.go).
     pub type_code: i32,
-    /// Type name string (e.g., "INT", "VARCHAR").
+    /// Type name string as reported by the server.
     pub type_name: String,
     /// Precision for numeric types.
     pub precision: u32,
-    /// Scale for decimal types.
+    /// Scale for decimal/datetime fractional types (mask bits stripped).
     pub scale: i16,
     /// Whether the column can be NULL.
     pub nullable: bool,
@@ -139,174 +190,351 @@ pub struct Column {
     /// LOB tab_id (only set for BLOB/CLOB columns).
     pub lob_tab_id: i32,
     /// LOB col_id (only set for BLOB/CLOB columns).
-    pub lob_col_id: i16,
+    pub lob_col_id: u16,
 }
 
 /// A single row of data from a query result.
 #[derive(Debug, Clone)]
 pub struct Row {
-    /// Row ID from the database.
+    /// Row ID from the database (rec_id low 16 bits).
     pub row_id: u16,
-    /// Column values as raw bytes.
+    /// Column values as raw wire cells. `None` = NULL (0xFFFE marker);
+    /// `Some(vec![])` = empty value.
     pub values: Vec<Option<Vec<u8>>>,
+    /// Column metadata shared with the result set — accessors are type-aware.
+    pub columns: Arc<Vec<Column>>,
+    /// Server encoding for text decoding.
+    pub encoding: ServerEncoding,
 }
 
 impl Row {
-    /// Get an i32 value at the given column index.
+    pub fn new(values: Vec<Option<Vec<u8>>>, columns: Arc<Vec<Column>>, encoding: ServerEncoding) -> Self {
+        Self {
+            row_id: 0,
+            values,
+            columns,
+            encoding,
+        }
+    }
+
+    fn col(&self, idx: usize) -> Option<&Column> {
+        self.columns.get(idx)
+    }
+
+    fn cell(&self, idx: usize) -> Result<&Vec<u8>> {
+        self.values
+            .get(idx)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| Error::DecodeError(format!("column {} is NULL or out of range", idx)))
+    }
+
+    fn type_err(&self, idx: usize, target: &str) -> Error {
+        let t = self.col(idx).map(|c| c.type_name.as_str()).unwrap_or("?");
+        Error::DecodeError(format!(
+            "cannot decode column {} (type {} #{}) as {}",
+            idx, t, self.col(idx).map(|c| c.type_code).unwrap_or(-1), target
+        ))
+    }
+
+    /// Strip the NBLOB head of an in-row LOB cell, returning the payload.
+    /// Head: [flag u8 = 0x01][blob_id i64][len i32][data] (13 bytes).
+    fn lob_in_row<'a>(cell: &'a [u8]) -> Option<&'a [u8]> {
+        if cell.len() >= 13 && cell[0] == NBLOB_HEAD_IN_ROW {
+            let len = i32::from_le_bytes(cell[9..13].try_into().unwrap()) as usize;
+            if cell.len() >= 13 + len {
+                return Some(&cell[13..13 + len]);
+            }
+        }
+        None
+    }
+
+    fn is_lob_type(&self, idx: usize) -> bool {
+        matches!(
+            self.col(idx).map(|c| c.type_code),
+            Some(code::BLOB) | Some(code::CLOB)
+        )
+    }
+
+    /// INT-family decode: exact-width little-endian per wire type.
+    fn int_bytes(&self, idx: usize, target: &str) -> Result<Vec<u8>> {
+        let val = self.cell(idx)?;
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        let width_ok = match tc {
+            code::TINYINT | code::BIT | code::BOOLEAN => val.len() >= 1,
+            code::SMALLINT => val.len() >= 2,
+            code::INT | code::XDEC_INT32 => val.len() >= 4,
+            code::BIGINT | code::XDEC_INT64 => val.len() >= 8,
+            // text/decimal handled by callers via parse
+            code::CHAR | code::VARCHAR | code::VARCHAR2 | code::DECIMAL => true,
+            _ => false,
+        };
+        if !width_ok {
+            return Err(self.type_err(idx, target));
+        }
+        Ok(val.clone())
+    }
+
+    /// Get an i32 value at the given column index (type-aware). Without
+    /// column metadata, falls back to shape-based little-endian decoding.
     pub fn get_i32(&self, idx: usize) -> Result<i32> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.len() < 4 {
-            if val.len() == 1 {
-                return Ok(val[0] as i32);
-            }
-            if val.len() == 2 {
-                return Ok(i32::from(i16::from_le_bytes([val[0], val[1]])));
-            }
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} too short for i32 ({} bytes)", idx, val.len()
-            )));
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        if tc == -1 {
+            let v = self.cell(idx)?;
+            return match v.len() {
+                1 => Ok(v[0] as i8 as i32),
+                2 => Ok(i16::from_le_bytes([v[0], v[1]]) as i32),
+                4 => Ok(i32::from_le_bytes(v[..4].try_into().unwrap())),
+                8 => Ok(i64::from_le_bytes(v[..8].try_into().unwrap()) as i32),
+                _ => Err(Error::DecodeError(format!("column {} too short for i32 ({} bytes)", idx, v.len()))),
+            };
         }
-        Ok(i32::from_le_bytes([val[0], val[1], val[2], val[3]]))
+        match tc {
+            code::TINYINT | code::BIT | code::BOOLEAN => {
+                let v = self.cell(idx)?;
+                Ok(v[0] as i8 as i32)
+            }
+            code::SMALLINT => {
+                let v = self.cell(idx)?;
+                Ok(i16::from_le_bytes([v[0], v[1]]) as i32)
+            }
+            code::INT | code::XDEC_INT32 => {
+                let v = self.cell(idx)?;
+                Ok(i32::from_le_bytes(v[..4].try_into().unwrap()))
+            }
+            code::BIGINT | code::XDEC_INT64 => {
+                let v = self.cell(idx)?;
+                let n = i64::from_le_bytes(v[..8].try_into().unwrap());
+                i32::try_from(n).map_err(|_| {
+                    Error::DecodeError(format!("column {} i64 value {} out of i32 range", idx, n))
+                })
+            }
+            code::CHAR | code::VARCHAR | code::VARCHAR2 => {
+                let s = self.get_str(idx)?;
+                s.trim().parse::<i32>().map_err(|_| self.type_err(idx, "i32"))
+            }
+            code::DECIMAL => {
+                let s = self.decimal_string(idx)?;
+                s.parse::<i32>().map_err(|_| self.type_err(idx, "i32"))
+            }
+            _ => {
+                let _ = self.int_bytes(idx, "i32");
+                Err(self.type_err(idx, "i32"))
+            }
+        }
     }
 
-    /// Get an i64 value at the given column index.
+    /// Get an i64 value at the given column index (type-aware).
     pub fn get_i64(&self, idx: usize) -> Result<i64> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.len() < 8 {
-            if val.len() >= 4 {
-                return Ok(i64::from(i32::from_le_bytes([val[0], val[1], val[2], val[3]])));
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        if tc == -1 {
+            let v = self.cell(idx)?;
+            return match v.len() {
+                1 => Ok(v[0] as i8 as i64),
+                2 => Ok(i16::from_le_bytes([v[0], v[1]]) as i64),
+                4 => Ok(i32::from_le_bytes(v[..4].try_into().unwrap()) as i64),
+                8 => Ok(i64::from_le_bytes(v[..8].try_into().unwrap())),
+                _ => Err(Error::DecodeError(format!("column {} too short for i64 ({} bytes)", idx, v.len()))),
+            };
+        }
+        match tc {
+            code::TINYINT | code::BIT | code::BOOLEAN => {
+                let v = self.cell(idx)?;
+                Ok(v[0] as i8 as i64)
             }
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} too short for i64", idx
-            )));
+            code::SMALLINT => {
+                let v = self.cell(idx)?;
+                Ok(i16::from_le_bytes([v[0], v[1]]) as i64)
+            }
+            code::INT | code::XDEC_INT32 => {
+                let v = self.cell(idx)?;
+                Ok(i32::from_le_bytes(v[..4].try_into().unwrap()) as i64)
+            }
+            code::BIGINT | code::XDEC_INT64 => {
+                let v = self.cell(idx)?;
+                Ok(i64::from_le_bytes(v[..8].try_into().unwrap()))
+            }
+            code::CHAR | code::VARCHAR | code::VARCHAR2 => {
+                let s = self.get_str(idx)?;
+                s.trim().parse::<i64>().map_err(|_| self.type_err(idx, "i64"))
+            }
+            code::DECIMAL => {
+                let s = self.decimal_string(idx)?;
+                s.parse::<i64>().map_err(|_| self.type_err(idx, "i64"))
+            }
+            _ => Err(self.type_err(idx, "i64")),
         }
-        Ok(i64::from_le_bytes([val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7]]))
     }
 
-    /// Get a &str value at the given column index.
-    ///
-    /// For text types (VARCHAR, CHAR, CLOB) this reads UTF-8 directly.
-    pub fn get_str(&self, idx: usize) -> Result<&str> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        std::str::from_utf8(val).map_err(|e| {
-            crate::error::Error::DecodeError(format!("invalid UTF-8: {}", e))
-        })
+    /// Get an i16 value (type-aware).
+    pub fn get_i16(&self, idx: usize) -> Result<i16> {
+        let i = self.get_i32(idx)?;
+        i16::try_from(i).map_err(|_| self.type_err(idx, "i16"))
     }
 
-    /// Get a f64 value at the given column index.
+    /// Get an i8 value (type-aware).
+    pub fn get_i8(&self, idx: usize) -> Result<i8> {
+        let i = self.get_i32(idx)?;
+        i8::try_from(i).map_err(|_| self.type_err(idx, "i8"))
+    }
+
+    /// Get the DECIMAL cell as its exact textual value (weight/scale applied).
+    pub fn decimal_string(&self, idx: usize) -> Result<String> {
+        let val = self.cell(idx)?;
+        let col = self.col(idx);
+        let scale = col.map(|c| c.scale).unwrap_or(0);
+        decode_decimal_to_string(val, scale)
+            .ok_or_else(|| Error::DecodeError(format!("column {} invalid DECIMAL cell", idx)))
+    }
+
+    /// Get a text value (type-aware). Numeric/temporal/decimal columns are
+    /// converted to their textual form; binary columns raise a conversion
+    /// error (use `get_bytes` for those).
+    pub fn get_str(&self, idx: usize) -> Result<String> {
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        match tc {
+            code::CHAR | code::VARCHAR | code::VARCHAR2 => {
+                let v = self.cell(idx)?;
+                Ok(decode_from_server(self.encoding, v))
+            }
+            code::CLOB => {
+                let v = self.cell(idx)?;
+                if v.first() == Some(&0x02) {
+                    return Err(Error::DecodeError(format!(
+                        "column {} holds an out-of-row LOB locator — resolve it with Client::read_lob",
+                        idx
+                    )));
+                }
+                let data = Self::lob_in_row(v).unwrap_or(v);
+                Ok(decode_from_server(self.encoding, data))
+            }
+            code::TINYINT | code::SMALLINT | code::INT | code::BIGINT | code::XDEC_INT32
+            | code::XDEC_INT64 => {
+                let i = self.get_i64(idx)?;
+                Ok(i.to_string())
+            }
+            code::BIT | code::BOOLEAN => {
+                let v = self.cell(idx)?;
+                Ok(if v[0] != 0 { "1" } else { "0" }.to_string())
+            }
+            code::REAL | code::DOUBLE => {
+                let f = self.get_f64(idx)?;
+                Ok(format!("{}", f))
+            }
+            code::DECIMAL => self.decimal_string(idx),
+            code::DATE | code::TIME | code::DATETIME | code::DATETIME2 | code::TIME_TZ
+            | code::DATETIME_TZ | code::DATETIME2_TZ => self.datetime_string(idx),
+            -1 => {
+                // No column metadata: assume text (legacy behavior)
+                let v = self.cell(idx)?;
+                std::str::from_utf8(v)
+                    .map(|s| s.to_string())
+                    .map_err(|e| Error::DecodeError(format!("invalid UTF-8: {}", e)))
+            }
+            _ => Err(self.type_err(idx, "str")),
+        }
+    }
+
+    /// Get an f64 value (type-aware).
     pub fn get_f64(&self, idx: usize) -> Result<f64> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.len() < 8 {
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} too short for f64", idx
-            )));
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        match tc {
+            code::REAL => {
+                let v = self.cell(idx)?;
+                Ok(f32::from_le_bytes(v[..4].try_into().unwrap()) as f64)
+            }
+            code::DOUBLE => {
+                let v = self.cell(idx)?;
+                Ok(f64::from_le_bytes(v[..8].try_into().unwrap()))
+            }
+            code::DECIMAL => {
+                let s = self.decimal_string(idx)?;
+                s.parse::<f64>().map_err(|_| self.type_err(idx, "f64"))
+            }
+            code::CHAR | code::VARCHAR | code::VARCHAR2 => {
+                let s = self.get_str(idx)?;
+                s.trim().parse::<f64>().map_err(|_| self.type_err(idx, "f64"))
+            }
+            code::TINYINT | code::SMALLINT | code::INT | code::BIGINT | code::XDEC_INT32
+            | code::XDEC_INT64 => {
+                let i = self.get_i64(idx)?;
+                Ok(i as f64)
+            }
+            -1 => {
+                let v = self.cell(idx)?;
+                match v.len() {
+                    4 => Ok(f32::from_le_bytes(v[..4].try_into().unwrap()) as f64),
+                    8 => Ok(f64::from_le_bytes(v[..8].try_into().unwrap())),
+                    _ => Err(Error::DecodeError(format!("column {} too short for f64", idx))),
+                }
+            }
+            _ => Err(self.type_err(idx, "f64")),
         }
-        let bytes: [u8; 8] = val[..8].try_into().unwrap();
-        Ok(f64::from_le_bytes(bytes))
+    }
+
+    /// Get an f32 value (type-aware).
+    pub fn get_f32(&self, idx: usize) -> Result<f32> {
+        Ok(self.get_f64(idx)? as f32)
     }
 
     /// Check if the value at the given column index is NULL.
+    /// A zero-length cell is an EMPTY value, not NULL (zq.go:1496-1505 — only
+    /// the 0xFFFE marker means NULL).
     pub fn is_null(&self, idx: usize) -> bool {
-        match self.values.get(idx) {
-            None | Some(None) => true,
-            Some(Some(v)) => v.is_empty(),
-        }
+        matches!(self.values.get(idx), None | Some(None))
     }
 
-    /// Get a TIMESTAMP value at the given column index as a human-readable string.
-    ///
-    /// DM encodes TIMESTAMP as 11 bytes: year(2 BE) + month(1) + day(1) + hour(1) + minute(1) + second(1) + nanosecond(4 BE).
-    /// Falls back to UTF-8/lossy if the data doesn't match binary format.
-    pub fn get_timestamp(&self, idx: usize) -> Result<String> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-
-        if val.len() == 11 {
-            let year = u16::from_be_bytes([val[0], val[1]]) as i32;
-            let month = val[2];
-            let day = val[3];
-            let hour = val[4];
-            let minute = val[5];
-            let second = val[6];
-            let nano = u32::from_be_bytes([val[7], val[8], val[9], val[10]]);
-            if nano > 0 {
-                Ok(format!(
-                    "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:09}",
-                    year, month, day, hour, minute, second, nano
-                ))
-            } else {
-                Ok(format!(
-                    "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    year, month, day, hour, minute, second
-                ))
+    /// Get raw bytes at the given column index. For BLOB/BINARY/VARBINARY
+    /// cells carrying an in-row NBLOB head, the head is stripped and only the
+    /// payload returned.
+    pub fn get_bytes(&self, idx: usize) -> Result<Vec<u8>> {
+        let v = self.cell(idx)?;
+        if self.is_lob_type(idx) {
+            if let Some(data) = Self::lob_in_row(v) {
+                return Ok(data.to_vec());
             }
-        } else if val.len() == 7 {
-            // DATE format: year(2 BE) + month(1) + day(1) + hour(1) + minute(1) + second(1)
-            let year = u16::from_be_bytes([val[0], val[1]]) as i32;
-            let month = val[2];
-            let day = val[3];
-            let hour = val[4];
-            let minute = val[5];
-            let second = val[6];
-            Ok(format!(
-                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-                year, month, day, hour, minute, second
-            ))
-        } else {
-            // Fallback: UTF-8 or lossy via get_string
-            self.get_string(idx)
+            // out-of-row locator: return a typed error instead of the raw
+            // 21-byte NBLOB head (which is not the content).
+            return Err(Error::DecodeError(format!(
+                "column {} holds an out-of-row LOB locator — resolve it with Client::read_lob",
+                idx
+            )));
         }
+        Ok(v.clone())
     }
 
-    /// Get a DATE value at the given column index as a human-readable string.
+    /// Get a temporal value (DATE/TIME/DATETIME/DATETIME2 and TZ variants) as
+    /// a formatted string, decoding the packed bit fields (h.go
+    /// dmdtDecodeFast). Text columns are returned as-is.
+    pub fn datetime_string(&self, idx: usize) -> Result<String> {
+        let v = self.cell(idx)?;
+        let col = self.col(idx);
+        let tc = col.map(|c| c.type_code).unwrap_or(-1);
+        let scale = col.map(|c| c.scale).unwrap_or(0);
+        decode_datetime_to_string(v, tc, scale)
+            .ok_or_else(|| Error::DecodeError(format!("column {} invalid temporal cell ({} bytes)", idx, v.len())))
+    }
+
+    /// Alias kept for compatibility with earlier call sites: `TIMESTAMP`
+    /// columns and the rest of the temporal family share one decoder.
+    pub fn get_timestamp(&self, idx: usize) -> Result<String> {
+        self.datetime_string(idx)
+    }
+
     pub fn get_date(&self, idx: usize) -> Result<String> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-
-        if val.len() == 7 {
-            let year = u16::from_be_bytes([val[0], val[1]]) as i32;
-            let month = val[2];
-            let day = val[3];
-            let hour = val[4];
-            let minute = val[5];
-            let second = val[6];
-            Ok(format!(
-                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-                year, month, day, hour, minute, second
-            ))
-        } else {
-            self.get_string(idx)
-        }
+        self.datetime_string(idx)
     }
 
-    /// Get the number of columns in this row.
+    /// Number of columns in this row.
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Check if the row has no columns.
+    /// Whether the row has no columns.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
     /// Get a decoded DmValue at the given column index.
-    /// Uses the column type_code to decode the raw bytes.
     pub fn get(&self, idx: usize, columns: &[Column]) -> Option<DmValue> {
         let data = self.values.get(idx)?.as_ref()?;
         if data.is_empty() {
@@ -318,110 +546,46 @@ impl Row {
             dm_ty,
             data,
             matches!(dm_ty, DmValueType::BLOB | DmValueType::CLOB)
-                .then_some((col.lob_tab_id, col.lob_col_id)),
+                .then_some((col.lob_tab_id, col.lob_col_id as i16)),
         )
     }
 
-    /// Get an i16 value at the given column index.
-    pub fn get_i16(&self, idx: usize) -> Result<i16> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.len() < 2 {
-            if val.len() == 1 {
-                return Ok(val[0] as i16);
-            }
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} too short for i16", idx
-            )));
-        }
-        Ok(i16::from_le_bytes([val[0], val[1]]))
-    }
-
-    /// Get an i8 value at the given column index.
-    pub fn get_i8(&self, idx: usize) -> Result<i8> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.is_empty() {
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} is NULL", idx
-            )));
-        }
-        Ok(val[0] as i8)
-    }
-
-    /// Get a f32 value at the given column index.
-    pub fn get_f32(&self, idx: usize) -> Result<f32> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref())
-            .ok_or(crate::error::Error::DecodeError(format!(
-                "column {} is NULL or out of range", idx
-            )))?;
-        if val.len() < 4 {
-            return Err(crate::error::Error::DecodeError(format!(
-                "column {} too short for f32", idx
-            )));
-        }
-        Ok(f32::from_le_bytes([val[0], val[1], val[2], val[3]]))
-    }
-
-    /// Get raw bytes at the given column index.
-    pub fn get_bytes(&self, idx: usize) -> Result<Vec<u8>> {
-        match self.values.get(idx) {
-            Some(Some(v)) => Ok(v.clone()),
-            Some(None) => Ok(vec![]),
-            None => Err(crate::error::Error::DecodeError(format!(
-                "column {} out of range", idx
-            ))),
-        }
-    }
-
-    /// Get an Option<i32> at the given column index (NULL-safe).
+    /// NULL-safe i32.
     pub fn get_opt_i32(&self, idx: usize) -> Result<Option<i32>> {
-        match self.values.get(idx) {
-            Some(Some(v)) if !v.is_empty() => Ok(Some(self.get_i32(idx)?)),
-            _ => Ok(None),
+        if self.is_null(idx) {
+            return Ok(None);
         }
+        Ok(Some(self.get_i32(idx)?))
     }
 
-    /// Get an Option<i64> at the given column index (NULL-safe).
+    /// NULL-safe i64.
     pub fn get_opt_i64(&self, idx: usize) -> Result<Option<i64>> {
-        match self.values.get(idx) {
-            Some(Some(v)) if !v.is_empty() => Ok(Some(self.get_i64(idx)?)),
-            _ => Ok(None),
+        if self.is_null(idx) {
+            return Ok(None);
         }
+        Ok(Some(self.get_i64(idx)?))
     }
 
-    /// Get an Option<&str> at the given column index (NULL-safe).
-    pub fn get_opt_str(&self, idx: usize) -> Result<Option<&str>> {
-        match self.values.get(idx) {
-            Some(Some(v)) if !v.is_empty() => Ok(Some(std::str::from_utf8(v).map_err(|e| {
-                crate::error::Error::DecodeError(format!("invalid UTF-8: {}", e))
-            })?)),
-            _ => Ok(None),
+    /// NULL-safe text.
+    pub fn get_opt_str(&self, idx: usize) -> Result<Option<String>> {
+        if self.is_null(idx) {
+            return Ok(None);
         }
+        Ok(Some(self.get_str(idx)?))
     }
 
-    /// Get an Option<f64> at the given column index (NULL-safe).
+    /// NULL-safe f64.
     pub fn get_opt_f64(&self, idx: usize) -> Result<Option<f64>> {
-        match self.values.get(idx) {
-            Some(Some(v)) if !v.is_empty() => Ok(Some(self.get_f64(idx)?)),
-            _ => Ok(None),
+        if self.is_null(idx) {
+            return Ok(None);
         }
+        Ok(Some(self.get_f64(idx)?))
     }
 
-    /// Get an owned String at the given column index (uses lossy UTF-8 fallback).
-    ///
-    /// Unlike `get_str()` which returns a borrowed `&str` and fails on invalid UTF-8,
-    /// this method always succeeds by replacing invalid sequences with U+FFFD.
-    /// Useful for binary-ish data or server status strings.
+    /// Lossy text (escape hatch for binary-ish data).
     pub fn get_string(&self, idx: usize) -> Result<String> {
-        let val = self.values.get(idx).and_then(|v| v.as_ref()).ok_or(
-            crate::error::Error::DecodeError(format!("column {} is NULL or out of range", idx)),
-        )?;
-        Ok(String::from_utf8_lossy(val).into_owned())
+        let v = self.cell(idx)?;
+        Ok(String::from_utf8_lossy(v).into_owned())
     }
 
     /// Placeholder: find column index by name (case-insensitive match).
@@ -430,632 +594,487 @@ impl Row {
     }
 }
 
-/// Server->Client EXEC_RESPONSE (type 0).
-#[derive(Debug, Clone)]
-pub struct ExecResponse {
-    /// Number of columns in the result.
-    pub col_count: u16,
-    /// Number of rows returned.
-    pub row_count: u32,
-    /// Column metadata.
-    pub columns: Vec<Column>,
-    /// Row data (column-major order).
-    pub rows: Vec<Row>,
-}
+// ---------------------------------------------------------------------------
+// Decoders
+// ---------------------------------------------------------------------------
 
-/// Decode DM binary DECIMAL to text representation.
-fn decode_dm_decimal_to_text(data: &[u8], scale: i16) -> Option<String> {
+/// Go o.go `decodeDecimal` + `DmDecimal::String()` with declared scale.
+/// Cell: [flag u8][digit-pair bytes...]; flag bit7 = sign, exp = flag - 0xC1
+/// (positive) / 0x3E - flag (negative); each byte = one 2-digit pair
+/// (byte - 1 positive / 101 - byte negative); weight = exp*2 - (len(digits)-2).
+pub fn decode_decimal_to_string(data: &[u8], scale: i16) -> Option<String> {
     const FLAG_ZERO: u8 = 0x80;
     const FLAG_POSITIVE: i32 = 0xC1;
     const FLAG_NEGTIVE: i32 = 0x3E;
     const NUM_POSITIVE: i32 = 1;
     const NUM_NEGTIVE: i32 = 101;
-    if data.is_empty() || data.len() > 21 { return None; }
-    if data[0] == FLAG_ZERO || data.len() == 1 { return Some("0".to_string()); }
-    let sign = if data[0] & FLAG_ZERO != 0 { "" } else { "-" };
-    let flag = data[0] as i32;
-    let _exp = if !sign.is_empty() { flag - FLAG_POSITIVE } else { FLAG_NEGTIVE - flag };
-    let mut sf = String::new();
-    for &b in &data[1..] {
-        let digit = if sign.is_empty() {
-            b as i32 - NUM_POSITIVE
-        } else {
-            NUM_NEGTIVE - b as i32
-        };
-        if digit < 0 || digit > 99 { break; }
-        sf.push_str(&format!("{:02}", digit));
+
+    if data.is_empty() || data.len() > 21 {
+        return None;
     }
-    if sf.is_empty() { return None; }
-    Some(format!("{}{}", sign, sf.trim_start_matches('0')))
+    if data[0] == FLAG_ZERO || data.len() == 1 {
+        return Some(pad_scale("0", 0, scale));
+    }
+    let positive = data[0] & FLAG_ZERO != 0;
+    let flag = data[0] as i32;
+    let exp = if positive { flag - FLAG_POSITIVE } else { FLAG_NEGTIVE - flag };
+
+    let mut digits = String::new();
+    for &b in &data[1..] {
+        let digit = if positive { b as i32 - NUM_POSITIVE } else { NUM_NEGTIVE - b as i32 };
+        if !(0..=99).contains(&digit) {
+            break;
+        }
+        if digit < 10 {
+            digits.push('0');
+        }
+        digits.push_str(&digit.to_string());
+    }
+    if digits.is_empty() {
+        return None;
+    }
+
+    // weight = exp*2 - (len(digits) - 2)
+    let weight = exp * 2 - (digits.len() as i32 - 2);
+    let mut s = place_dot(&digits, weight);
+    // strip a single leading '0' unless the string starts with "0."
+    if s.len() > 1 && s.starts_with('0') && !s[1..].starts_with('.') {
+        s = s[1..].to_string();
+    }
+    let negative = !positive;
+    if negative && s != "0" {
+        s = format!("-{}", s);
+    }
+    let frac_len = s.split_once('.').map(|(_, f)| f.len()).unwrap_or(0) as i16;
+    Some(pad_scale(&s, frac_len, scale))
+}
+
+/// Insert the decimal point per weight (o.go DmDecimal::String).
+fn place_dot(digits: &str, weight: i32) -> String {
+    if weight > 0 {
+        format!("{}{}", digits, "0".repeat(weight as usize))
+    } else if weight < 0 {
+        let mut d = digits.to_string();
+        if d.len() < (-weight) as usize {
+            d = format!("{}{}", "0".repeat((-weight) as usize - d.len() + 1), d);
+        }
+        let dot = (d.len() as i32 + weight) as usize;
+        format!("{}.{}", &d[..dot], &d[dot..])
+    } else {
+        digits.to_string()
+    }
+}
+
+fn pad_scale(s: &str, frac_len: i16, scale: i16) -> String {
+    if scale <= 0 {
+        return s.to_string();
+    }
+    if !s.contains('.') {
+        if frac_len <= 0 {
+            return format!("{}.{:0width$}", s, 0, width = scale as usize);
+        }
+        return s.to_string();
+    }
+    if frac_len < scale {
+        format!("{}{}", s, "0".repeat((scale - frac_len) as usize))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Decode a packed temporal cell to text (h.go dmdtDecodeFast + dtToString).
+/// Returns None for lengths that don't match any temporal precision.
+pub fn decode_datetime_to_string(v: &[u8], type_code: i32, scale: i16) -> Option<String> {
+    if v.len() < 3 {
+        return None;
+    }
+    let rd_u16 = |off: usize| -> i32 { u16::from_le_bytes([v[off], v[off + 1]]) as i32 };
+
+    let mut year;
+    let month;
+    let day;
+    let mut hour = 0i32;
+    let mut minute = 0i32;
+    let mut second = 0i32;
+    let mut nsec = 0i64;
+
+    match v.len() {
+        3 => {
+            // DATE
+            year = rd_u16(0) & 0x7FFF;
+            if year > 9999 {
+                year = i32::from(((year as u16) | 0x8000) as i16);
+            }
+            month = (((v[1] >> 7) & 0x1) as i32) + (((v[2] & 0x07) as i32) << 1);
+            day = (((v[2] & 0xF8) >> 3) & 0x1f) as i32;
+        }
+        5 => {
+            // TIME
+            hour = (v[0] & 0x1F) as i32;
+            minute = (((v[0] >> 5) & 0x07) + ((v[1] & 0x07) << 3)) as i32;
+            second = (((v[1] >> 3) & 0x1f) + ((v[2] & 0x01) << 5)) as i32;
+            nsec = ((((v[2] >> 1) & 0x7f) as i64)
+                + (((v[3] & 0xff) as i64) << 7)
+                + (((v[4] & 0x1F) as i64) << 15))
+                * 1000;
+            year = 1900;
+            month = 1;
+            day = 1;
+        }
+        8 => {
+            // DATETIME
+            year = rd_u16(0) & 0x7FFF;
+            if year > 9999 {
+                year = i32::from(((year as u16) | 0x8000) as i16);
+            }
+            month = (((v[1] >> 7) & 0x1) as i32) + (((v[2] & 0x07) as i32) << 1);
+            day = (((v[2] & 0xF8) >> 3) & 0x1f) as i32;
+            hour = (v[3] & 0x1F) as i32;
+            minute = (((v[3] >> 5) & 0x07) + ((v[4] & 0x07) << 3)) as i32;
+            second = (((v[4] >> 3) & 0x1f) + ((v[5] & 0x01) << 5)) as i32;
+            nsec = ((((v[5] >> 1) & 0x7f) as i64)
+                + (((v[6] & 0x00ff) as i64) << 7)
+                + (((v[7] & 0x1F) as i64) << 15))
+                * 1000;
+        }
+        9 => {
+            // DATETIME2 — nanoseconds use 23-bit tail without ×1000
+            year = rd_u16(0) & 0x7FFF;
+            if year > 9999 {
+                year = i32::from(((year as u16) | 0x8000) as i16);
+            }
+            month = (((v[1] >> 7) & 0x1) as i32) + (((v[2] & 0x07) as i32) << 1);
+            day = (((v[2] & 0xF8) >> 3) & 0x1f) as i32;
+            hour = (v[3] & 0x1F) as i32;
+            minute = (((v[3] >> 5) & 0x07) + ((v[4] & 0x07) << 3)) as i32;
+            second = (((v[4] >> 3) & 0x1f) + ((v[5] & 0x01) << 5)) as i32;
+            nsec = (((v[5] >> 1) & 0x7f) as i64)
+                + (((v[6] & 0x00ff) as i64) << 7)
+                + (((v[7] & 0x00ff) as i64) << 15)
+                + (((v[8] & 0x7F) as i64) << 23);
+        }
+        7 | 10 | 11 => {
+            // TIME_TZ / DATETIME_TZ / DATETIME2_TZ — base part + trailing i16 tz
+            let (base, tc_base) = if v.len() == 7 {
+                (5usize, code::TIME)
+            } else if v.len() == 10 {
+                (8usize, code::DATETIME)
+            } else {
+                (9usize, code::DATETIME2)
+            };
+            let base_cell = &v[..base];
+            let s = decode_datetime_to_string(base_cell, tc_base, scale)?;
+            // Re-decode base to rebuild fields is redundant; format directly.
+            let tz = i16::from_le_bytes([v[v.len() - 2], v[v.len() - 1]]);
+            return Some(append_tz(&s, tz));
+        }
+        _ => return None,
+    }
+
+    let _ = type_code; // dispatch is length-based (mirrors h.go)
+    let mut s = format!("{:04}-{:02}-{:02}", year, month, day);
+    if v.len() >= 5 {
+        s = format!(
+            "{} {:02}:{:02}:{:02}",
+            s, hour, minute, second
+        );
+        if scale > 0 && nsec > 0 {
+            let frac = format!("{:09}", nsec);
+            s = format!("{}.{}", s, &frac[..(scale as usize).min(9)]);
+        }
+    }
+    Some(s)
+}
+
+fn append_tz(s: &str, tz_minutes: i16) -> String {
+    let sign = if tz_minutes < 0 { '-' } else { '+' };
+    let m = tz_minutes.unsigned_abs();
+    format!("{}{}{:02}", s, sign, m)
+}
+
+// ---------------------------------------------------------------------------
+// ExecResponse
+// ---------------------------------------------------------------------------
+
+/// Server->Client execution result (ACK 187 / EXEC_RESPONSE 129).
+#[derive(Debug, Clone)]
+pub struct ExecResponse {
+    pub ret_sql_type: u16,
+    pub col_count: u16,
+    /// Affected rows for DML (header @24).
+    pub update_count: i64,
+    /// Rows in this response (header @35).
+    pub row_count: u32,
+    /// Auto-increment/identity value of the inserted row (dm_build_334):
+    /// flags@59 bit1 clear + update_count==1 → header rowid@43;
+    /// bit1 set → last i64 of the payload id list.
+    pub last_insert_id: i64,
+    /// OUT-parameter values (header @32 count; zq.go:1357-1392) in the order
+    /// of the statement's OUT/INOUT parameter slots.
+    pub out_params: Vec<Option<Vec<u8>>>,
+    /// Per-row affected counts when flags@59 bit0 is set (batch execution,
+    /// zq.go:1318-1335).
+    pub update_counts: Vec<i64>,
+    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
+    pub trx_status: i32,
 }
 
 impl ExecResponse {
-    /// Parse from raw payload bytes.
-    ///
-    /// Supports both EXEC (type 5) metadata-only responses and
-    /// OPTIMIZED_PREPARE_EXEC (type 91) responses with inline row data.
-    pub fn from_bytes(data: &[u8], server_encoding: ServerEncoding) -> Result<Self> {
-        if data.len() < 16 {
-            return Err(crate::error::Error::Incomplete);
+    /// Parse from the frame-header reserved area (`frame[20..64]`) and payload.
+    pub fn from_wire(
+        header_area: &[u8],
+        payload: &[u8],
+        server_encoding: ServerEncoding,
+    ) -> Result<Self> {
+        let info = ExecRetInfo::parse(header_area)?;
+        if info.rs_bdta {
+            return Err(Error::DecodeError(
+                "BDTA rowset format is not supported by this client".into(),
+            ));
         }
 
-        // === Fixed Header (16 bytes) ===
-        let sub_type = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        let _flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-        let _reserved = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-        let header_row_count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
-
-        // If data is too short for first column header, return what we can.
-        // For DML (INSERT/UPDATE/DELETE) the affected row count is in the fixed
-        // 16-byte header — so we still extract it even without column metadata.
-        if data.len() < 32 {
-            return Ok(ExecResponse {
-                col_count: 0,
-                row_count: header_row_count,
-                columns: vec![],
-                rows: vec![],
-            });
+        let mut cur = 0usize;
+        let mut columns: Vec<Column> = Vec::with_capacity(info.col_count as usize);
+        for _ in 0..info.col_count {
+            let col = parse_column(payload, &mut cur, server_encoding)?;
+            columns.push(col);
         }
+        let col_arc: Arc<Vec<Column>> = Arc::new(columns.clone());
 
-        // === First Column Header (16 bytes, offset 16) ===
-        // Note: first_col_type at offset 16 is unreliable on DM 8.1 — always returns 4 (INT).
-        // We derive the correct type_code from the type_name string instead.
-        let _first_col_type = i32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-        let first_nullable = u16::from_le_bytes([data[20], data[21]]);
-        let col_count = u16::from_le_bytes([data[22], data[23]]);
-        let col_name_len = u16::from_le_bytes([data[24], data[25]]) as usize;
-        let type_name_len = u16::from_le_bytes([data[26], data[27]]) as usize;
-        let table_name_len = u16::from_le_bytes([data[28], data[29]]) as usize;
-        let schema_name_len = u16::from_le_bytes([data[30], data[31]]) as usize;
-
-        let mut columns = Vec::with_capacity(col_count.max(1) as usize);
-        let mut offset = 32; // Column variable data starts at 32
-
-        // When col_count > 0, parse first column from the compact 16-byte header.
-        // When col_count == 0 (BIND_EXEC2 path), ALL columns use the expanded 32-byte
-        // format starting at offset 16 — skip the compact header parsing entirely.
-        if col_count > 0 {
-            // col_name (explicit length from col_name_len field at offset 24-25)
-            let col_name = if col_name_len > 0 && offset + col_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + col_name_len])
-            } else {
-                String::new()
-            };
-            offset += col_name_len;
-
-            // type_name
-            let type_name = if type_name_len > 0 && offset + type_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + type_name_len])
-            } else {
-                String::new()
-            };
-            offset += type_name_len;
-
-            // table_name
-            let table_name = if table_name_len > 0 && offset + table_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + table_name_len])
-            } else {
-                String::new()
-            };
-            offset += table_name_len;
-
-            // schema_name
-            let schema_name = if schema_name_len > 0 && offset + schema_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + schema_name_len])
-            } else {
-                String::new()
-            };
-            offset += schema_name_len;
-
-            // Skip null terminator after first col strings (if present)
-            if offset < data.len() && data[offset] == 0 {
-                offset += 1;
-            }
-
-            // Always derive type_code from type_name — the header field (offset 16)
-            // is unreliable on DM 8.1 (often returns 4/INT for all types).
-            let actual_type_code = type_name_to_code(&type_name);
-
-            columns.push(Column {
-                name: col_name,
-                type_code: actual_type_code,
-                type_name,
-                precision: 0,
-                scale: 0,
-                nullable: first_nullable != 0,
-                display_size: 0,
-                table_name,
-                schema_name,
-                lob_tab_id: 0,
-                lob_col_id: 0,
-            });
-        }
-
-        // === Subsequent Columns ===
-        // For sub_type=7 (full SELECT), OPE(91) may report col_count=1 even for
-        // multi-column queries. Parse columns dynamically until we hit row data.
-        //
-        // When col_count == 0 (BIND_EXEC2 path for SELECT with params), the server
-        // sends NO inline column metadata or row data — the data must be fetched
-        // via FETCH protocol. In this case skip dynamic parsing entirely.
-        //
-        // Verified against DM 8.1.3.62 wire protocol:
-        // First column: 16-byte compact header (already parsed above)
-        // Subsequent columns: 32-byte expanded header (NO gap between columns):
-        //   0   u32  col_type (LE)
-        //   4   u32  precision (LE)
-        //   8   u32  scale (LE)
-        //  12   u32  nullable_flags (LE)
-        //  16   u32  reserved (LE)
-        //  20   u16  reserved
-        //  22   u16  col_index (?)
-        //  24   u16  name_len
-        //  26   u16  type_name_len
-        //  28   u16  table_name_len
-        //  30   u16  schema_name_len
-        //  32   [col_name][type_name][table_name][schema_name] (no null terminator)
-        let use_dynamic = sub_type == 7 && col_count > 0;
-        // When col_count == 0 (BIND_EXEC2 SELECT path), all columns use the
-        // expanded 32-byte format starting at offset 16 (no compact first-column header).
-        // We reuse the dynamic parser logic with col_count as the parsed count.
-        let max_cols = if use_dynamic { 32 } else { (col_count as usize).max(columns.len()) };
-        let mut _parsed_cols = columns.len() as usize;
-        // For BIND_EXEC2 (col_count == 0), start parsing at offset 16 (right after header),
-        // reusing the expanded column parser loop below.
-        if col_count == 0 {
-            _parsed_cols = 0;
-            offset = 16;
-        }
-        let mut parsed_cols = 1;
-        while parsed_cols < max_cols {
-            // Save position before attempting to parse next column.
-            // If we don't find a valid column header, row data starts here.
-            let row_start = offset;
-
-            // Subsequent column header is 32 bytes
-            if offset + 32 > data.len() {
-                offset = row_start;
-                break;
-            }
-
-            let header_off = offset;
-
-            // Compact row format marker — row data starts here
-            if data[header_off] == 0x0C {
-                offset = row_start;
-                break;
-            }
-
-            // Expanded 32-byte header for subsequent columns
-            let _c_type = i32::from_le_bytes([
-                data[header_off], data[header_off + 1],
-                data[header_off + 2], data[header_off + 3],
-            ]);
-            // If c_type is 0 or invalid, we've hit row data — stop parsing columns
-            if _c_type == 0 || _c_type < -100 || _c_type > 100 {
-                offset = row_start;
-                break;
-            }
-            // precision/scale at offsets 4-11, not needed for basic parsing
-            let c_nullable = u32::from_le_bytes([
-                data[header_off + 12], data[header_off + 13],
-                data[header_off + 14], data[header_off + 15],
-            ]);
-            // reserved at offsets 16-23 (4 bytes + 2 u16)
-
-            // Length fields at offsets 24-31
-            let c_name_len = u16::from_le_bytes([data[header_off + 24], data[header_off + 25]]) as usize;
-            let c_type_name_len = u16::from_le_bytes([data[header_off + 26], data[header_off + 27]]) as usize;
-            let c_table_len = u16::from_le_bytes([data[header_off + 28], data[header_off + 29]]) as usize;
-            let c_schema_len = u16::from_le_bytes([data[header_off + 30], data[header_off + 31]]) as usize;
-
-            // Validate lengths — if unreasonable, we've hit row data
-            if c_name_len > 128 || c_type_name_len > 128 || c_table_len > 128 || c_schema_len > 128 {
-                offset = row_start;
-                break;
-            }
-
-            // Strings start at header_off + 32
-            offset = header_off + 32;
-            let c_name = if c_name_len > 0 && offset + c_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + c_name_len])
-            } else {
-                offset = row_start;
-                break;
-            };
-            offset += c_name_len;
-
-            let c_type_name = if c_type_name_len > 0 && offset + c_type_name_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + c_type_name_len])
-            } else { String::new() };
-            offset += c_type_name_len;
-
-            let c_table = if c_table_len > 0 && offset + c_table_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + c_table_len])
-            } else { String::new() };
-            offset += c_table_len;
-
-            let c_schema = if c_schema_len > 0 && offset + c_schema_len <= data.len() {
-                decode_from_server(server_encoding, &data[offset..offset + c_schema_len])
-            } else { String::new() };
-            offset += c_schema_len;
-
-            // For sub_type=7, the 32-byte header c_type field is unreliable for
-            // subsequent columns (e.g., VARCHAR returns 2 instead of 3).
-            // Always derive from type_name string instead.
-            let actual_c_type = type_name_to_code(&c_type_name);
-
-            // Read itemFlag (offset 16-17 within the 32-byte header) to detect LOB columns.
-            // itemFlag bits: 0x01=identity, 0x02=lob, 0x04=readonly
-            let item_flag = u16::from_le_bytes([
-                data[header_off + 16],
-                data[header_off + 17],
-            ]);
-            let is_lob = (item_flag & 0x02) != 0;
-
-            // For LOB columns, DM appends lobTabId (i32 LE) + lobColId (i16 LE) after the strings.
-            let (c_lob_tab_id, c_lob_col_id) = if is_lob && offset + 6 <= data.len() {
-                let tab_id = i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                offset += 4;
-                let col_id = i16::from_le_bytes([data[offset], data[offset + 1]]);
-                offset += 2;
-                (tab_id, col_id)
-            } else {
-                (0, 0)
-            };
-
-            columns.push(Column {
-                name: c_name,
-                type_code: actual_c_type,
-                type_name: c_type_name,
-                precision: 0,
-                scale: 0,
-                nullable: c_nullable != 0,
-                display_size: 0,
-                table_name: c_table,
-                schema_name: c_schema,
-                lob_tab_id: c_lob_tab_id,
-                lob_col_id: c_lob_col_id,
-            });
-            parsed_cols += 1;
-        }
-
-        // === Inline Row Data (OPE responses only) ===
-        // Two row formats depending on sub_type:
-        //   sub_type=2: compact format (V$VERSION style) - marker(1)+flags(1)+val_size(2)+value(N)
-        //   sub_type=7: full format (SELECT style) - row_hdr+col_offsets+values
-        let mut rows = Vec::new();
-        if sub_type == 2 {
-            // Compact row format (V$VERSION style):
-            // Each row: marker(0x0C) + flags(1) + val_size(2) + value(N) + padding
-            while offset + 4 <= data.len() && data[offset] != 0x0C {
-                offset += 1;
-            }
-            while offset + 4 <= data.len() && data[offset] == 0x0C {
-                let row_start = offset;
-                let _flags = data[offset + 1];
-                let val_size = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
-                if val_size == 0 || offset + 4 + val_size > data.len() { break; }
-                let value_bytes = data[offset + 4..offset + 4 + val_size].to_vec();
-                let next_scan = offset + 4 + val_size;
-                let mut found = false;
-                for scan in next_scan..data.len() {
-                    if data[scan] == 0x0C {
-                        offset = scan;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found { offset = data.len(); }
-                let mut values = Vec::with_capacity(columns.len());
-                values.push(Some(value_bytes));
-                for _ in 1..columns.len() {
-                    values.push(None);
-                }
-                // Decode string columns from server encoding, DECIMAL to text
-                for ci in 0..columns.len().min(values.len()) {
-                    if matches!(columns[ci].type_code, 3 | 14 | 16 | 23) {
-                        if let Some(ref val_bytes) = values[ci] {
-                            let decoded = decode_from_server(server_encoding, val_bytes);
-                            values[ci] = Some(decoded.into_bytes());
-                        }
-                    } else if matches!(columns[ci].type_code, 9 | 20) {
-                        if let Some(ref val_bytes) = values[ci] {
-                            if let Some(text) = decode_dm_decimal_to_text(val_bytes, columns[ci].scale) {
-                                values[ci] = Some(text.into_bytes());
-                            }
-                        }
-                    }
-                }
-                rows.push(Row { row_id: row_start as u16, values });
-            }
+        // DML responses (col_count == 0, retSqlType 157/158/159): payload =
+        // [flags bit0] i32 count + N×i64 per-row counts, then
+        // [flags bit1] i32 rows + rows×i64 auto-increment ids (dm_build_334,
+        // MsgVersion<8 servers — 8.1.2.x reports MsgVersion 6).
+        let mut update_counts: Vec<i64> = Vec::new();
+        let mut last_insert_id = if !info.rs_bdta && info.update_count == 1 {
+            info.row_id // flags bit1 clear: rowid@43 IS the generated id
         } else {
-            // Full row format (sub_type=7 and others)
-            // CRITICAL: The first byte (row_size) does NOT represent actual row length.
-            // DM 8.1.3.62: row_size=0x23=35 but actual row data spans ~50 bytes.
-            // Instead, calculate true row end from the column value offsets + sizes.
-            while offset + 10 <= data.len() {
-                let row_start = offset;
-                let _row_size = data[offset]; // Present but unreliable for advancement
-                let _flags = data[offset + 1];
-                let rec_id = u32::from_le_bytes([
-                    data[offset + 2], data[offset + 3], data[offset + 4], data[offset + 5],
-                ]);
+            0
+        };
+        let mut pc = 0usize;
+        if info.col_count == 0 && info.flags & 0x01 != 0 && pc + 4 <= payload.len() {
+            let n = i32::from_le_bytes(payload[pc..pc + 4].try_into().unwrap()) as usize;
+            pc += 4;
+            for _ in 0..n {
+                if pc + 8 > payload.len() {
+                    break;
+                }
+                update_counts.push(i64::from_le_bytes(payload[pc..pc + 8].try_into().unwrap()));
+                pc += 8;
+            }
+        }
+        if info.col_count == 0 && info.flags & 0x02 != 0 && pc + 4 <= payload.len() {
+            let n = i32::from_le_bytes(payload[pc..pc + 4].try_into().unwrap()) as usize;
+            pc += 4;
+            for _ in 0..n {
+                if pc + 8 > payload.len() {
+                    break;
+                }
+                last_insert_id = i64::from_le_bytes(payload[pc..pc + 8].try_into().unwrap());
+                pc += 8;
+            }
+        }
 
-                // Column offset table: col_count x 2 bytes, starting at row_start + 10
-                let offsets_start = row_start + 10;
-                let col_offsets: Vec<u16> = (0..columns.len())
-                    .map(|c| {
-                        let o = offsets_start + c * 2;
-                        if o + 2 <= data.len() {
-                            u16::from_le_bytes([data[o], data[o + 1]])
-                        } else { 0 }
-                    })
-                    .collect();
+        // OUT-parameter values (dm_build_303): sequential cells mapped to the
+        // statement's OUT/INOUT slots in order.
+        let mut out_params: Vec<Option<Vec<u8>>> = Vec::new();
+        if info.out_params_count > 0 {
+            for _ in 0..info.out_params_count {
+                if cur + 2 > payload.len() {
+                    out_params.push(None);
+                    continue;
+                }
+                let len = u16::from_le_bytes([payload[cur], payload[cur + 1]]);
+                cur += 2;
+                match len {
+                    NULL_MARKER => out_params.push(None),
+                    OFFROW_MARKER => {
+                        if cur + 4 > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        let dlen =
+                            u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        if cur + dlen > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        out_params.push(Some(payload[cur..cur + dlen].to_vec()));
+                        cur += dlen;
+                    }
+                    n => {
+                        if cur + n as usize > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        out_params.push(Some(payload[cur..cur + n as usize].to_vec()));
+                        cur += n as usize;
+                    }
+                }
+            }
+        }
 
-                // Parse values and track the furthest byte consumed
-                let mut values = Vec::with_capacity(columns.len());
-                let mut row_end = offsets_start + columns.len() * 2;
-                for (_ci, col_off) in col_offsets.iter().enumerate() {
-                    let val_abs = row_start + *col_off as usize;
-                    if val_abs + 2 > data.len() {
+        let mut rows: Vec<Row> = Vec::new();
+        if info.col_count > 0 && info.row_count > 0 && cur < payload.len() {
+            for _ in 0..info.row_count {
+                if cur + 2 + 8 + 2 * info.col_count as usize > payload.len() {
+                    break; // truncated response — keep what we have
+                }
+                cur += 2; // row size + flags (Go skips 2)
+                let rec_id = i64::from_le_bytes(payload[cur..cur + 8].try_into().unwrap());
+                cur += 8;
+                cur += 2 * info.col_count as usize; // offsets table
+                let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(info.col_count as usize);
+                for _ in 0..info.col_count {
+                    if cur + 2 > payload.len() {
                         values.push(None);
                         continue;
                     }
-                    let val_size = u16::from_le_bytes([data[val_abs], data[val_abs + 1]]) as usize;
-                    if val_size == 0 {
+                    let len = u16::from_le_bytes([payload[cur], payload[cur + 1]]);
+                    cur += 2;
+                    if len == NULL_MARKER {
                         values.push(None);
-                    } else if val_abs + 2 + val_size <= data.len() {
-                        values.push(Some(data[val_abs + 2..val_abs + 2 + val_size].to_vec()));
-                        let val_end = val_abs + 2 + val_size;
-                        if val_end > row_end { row_end = val_end; }
+                    } else if len == OFFROW_MARKER {
+                        if cur + 4 > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        let dlen =
+                            u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        if cur + dlen > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        values.push(Some(payload[cur..cur + dlen].to_vec()));
+                        cur += dlen;
                     } else {
-                        values.push(None);
+                        let n = len as usize;
+                        if cur + n > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        values.push(Some(payload[cur..cur + n].to_vec()));
+                        cur += n;
                     }
                 }
-
-                offset = row_end;
-                let reported = _row_size as usize;
-                if reported > 0 && row_start + reported > offset {
-                    offset = row_start + reported;
-                }
-                // Decode string columns from server encoding, DECIMAL to text
-                for ci in 0..columns.len().min(values.len()) {
-                    if matches!(columns[ci].type_code, 3 | 14 | 16 | 23) {
-                        if let Some(ref val_bytes) = values[ci] {
-                            let decoded = decode_from_server(server_encoding, val_bytes);
-                            values[ci] = Some(decoded.into_bytes());
-                        }
-                    } else if matches!(columns[ci].type_code, 9 | 20) {
-                        if let Some(ref val_bytes) = values[ci] {
-                            if let Some(text) = decode_dm_decimal_to_text(val_bytes, columns[ci].scale) {
-                                values[ci] = Some(text.into_bytes());
-                            }
-                        }
-                    }
-                }
-                rows.push(Row { row_id: rec_id as u16, values });
+                let mut row = Row::new(values, col_arc.clone(), server_encoding);
+                row.row_id = (rec_id & 0xffff) as u16;
+                rows.push(row);
             }
         }
 
         Ok(Self {
-            col_count,
-            row_count: header_row_count,
+            ret_sql_type: info.ret_sql_type,
+            col_count: info.col_count,
+            update_count: info.update_count,
+            row_count: info.row_count as u32,
+            last_insert_id,
+            update_counts,
+            out_params,
             columns,
             rows,
+            trx_status: info.trx_status,
         })
     }
 
-    /// Helper to safely read u32 LE.
-    #[allow(dead_code)]
-    fn safe_u32(data: &[u8], offset: usize) -> u32 {
-        if offset + 4 <= data.len() {
-            u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
-        } else {
-            0
-        }
-    }
-
-    /// Check if this response contains result rows.
     pub fn has_rows(&self) -> bool {
         !self.rows.is_empty()
     }
 
-    /// Get the number of columns.
     pub fn num_columns(&self) -> usize {
         self.columns.len()
     }
 
-    /// Get the number of rows.
     pub fn num_rows(&self) -> usize {
         self.rows.len()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_row_get_i32() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![1, 0, 0, 0])],
-        };
-        assert_eq!(row.get_i32(0).unwrap(), 1);
+/// Parse one uniform 32-byte column header + variable strings (zq.go:1396-1460).
+fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEncoding) -> Result<Column> {
+    fn u16le(p: &[u8], off: usize) -> Result<u16> {
+        if off + 2 > p.len() {
+            return Err(Error::Incomplete);
+        }
+        Ok(u16::from_le_bytes([p[off], p[off + 1]]))
+    }
+    fn i32le(p: &[u8], off: usize) -> Result<i32> {
+        if off + 4 > p.len() {
+            return Err(Error::Incomplete);
+        }
+        Ok(i32::from_le_bytes(p[off..off + 4].try_into().unwrap()))
     }
 
-    #[test]
-    fn test_row_get_i32_single_byte() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![42])],
-        };
-        assert_eq!(row.get_i32(0).unwrap(), 42);
+    if *cur + 32 > payload.len() {
+        return Err(Error::Incomplete);
     }
+    let col_type = i32le(payload, *cur)?;
+    let prec = i32le(payload, *cur + 4)?;
+    let mut scale = i32le(payload, *cur + 8)?;
+    let nullable = i32le(payload, *cur + 12)? != 0;
+    let item_flag = u16le(payload, *cur + 16)?;
+    // skip 4 + skip 2 (bytes 18-23)
+    let name_len = u16le(payload, *cur + 24)? as usize;
+    let type_name_len = u16le(payload, *cur + 26)? as usize;
+    let table_len = u16le(payload, *cur + 28)? as usize;
+    let schema_len = u16le(payload, *cur + 30)? as usize;
+    *cur += 32;
 
-    #[test]
-    fn test_row_get_str() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(b"hello".to_vec())],
-        };
-        assert_eq!(row.get_str(0).unwrap(), "hello");
-    }
+    let take = |n: usize, cur: &mut usize| -> String {
+        let end = (*cur + n).min(payload.len());
+        let s = decode_from_server(encoding, &payload[*cur..end]);
+        *cur = end;
+        s
+    };
+    let name = take(name_len, cur);
+    let type_name = take(type_name_len, cur);
+    let table_name = take(table_len, cur);
+    let schema_name = take(schema_len, cur);
 
-    #[test]
-    fn test_row_is_null() {
-        let row = Row {
-            row_id: 0,
-            values: vec![None, Some(vec![1, 2, 3])],
-        };
-        assert!(row.is_null(0));
-        assert!(!row.is_null(1));
-    }
+    let lob = item_flag & 0x02 != 0;
+    let (lob_tab_id, lob_col_id) = if lob {
+        let tab = i32le(payload, *cur).unwrap_or(0);
+        let cid = u16le(payload, *cur + 4).unwrap_or(0);
+        *cur += 6;
+        (tab, cid)
+    } else {
+        (0, 0)
+    };
 
-    #[test]
-    fn test_row_len() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![1]), Some(vec![2]), Some(vec![3])],
-        };
-        assert_eq!(row.len(), 3);
-        assert!(!row.is_empty());
+    // datetime scale masks (zq.go:1437-1450)
+    let mut mask = 0i32;
+    if col_type == code::DATETIME || col_type == code::DATETIME2 {
+        if scale & LOCAL_DATETIME_SCALE_MASK != 0 {
+            scale &= !LOCAL_DATETIME_SCALE_MASK;
+            mask = 1;
+        } else if scale & ORACLE_DATE_SCALE_MASK != 0 {
+            scale &= !ORACLE_DATE_SCALE_MASK;
+            mask = 2;
+        }
     }
+    // ORACLE float mask (zq.go:1451-1455)
+    let precision = if col_type == code::DECIMAL && scale == ORACLE_FLOAT_SCALE_MASK {
+        scale = -1;
+        ((prec as f64) * 0.30103).round() as i32 + 1
+    } else {
+        prec
+    };
+    let _ = mask;
 
-    #[test]
-    fn test_row_get_i64() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![42, 0, 0, 0, 0, 0, 0, 0])],
-        };
-        assert_eq!(row.get_i64(0).unwrap(), 42);
-    }
-
-    #[test]
-    fn test_exec_response_has_rows() {
-        let resp = ExecResponse {
-            col_count: 0,
-            row_count: 0,
-            columns: vec![],
-            rows: vec![],
-        };
-        assert!(!resp.has_rows());
-    }
-
-    #[test]
-    fn test_exec_response_minimal_empty() {
-        // Valid empty response: header(16) + col_header(16) + null_terminator(1)
-        let data = [
-            0x07, 0x00, 0x00, 0x00, // sub_type
-            0x04, 0x00, 0x00, 0x00, // flags
-            0x00, 0x00, 0x00, 0x00, // reserved
-            0x00, 0x00, 0x00, 0x00, // row_count = 0
-            0x00, 0x00, 0x00, 0x00, // col_type = 0
-            0x00, 0x00,             // nullable
-            0x00, 0x00,             // display
-            0x00, 0x00,             // col_count = 0
-            0x00, 0x00,             // type_name_len
-            0x00, 0x00,             // table_name_len
-            0x00, 0x00,             // schema_name_len
-        ];
-        let resp = ExecResponse::from_bytes(&data, ServerEncoding::Utf8).unwrap();
-        assert_eq!(resp.col_count, 0);
-        assert_eq!(resp.num_columns(), 0);
-        assert_eq!(resp.num_rows(), 0);
-    }
-
-    #[test]
-    fn test_exec_response_select1_ope() {
-        // OPE response for "SELECT 1 FROM DUAL" (58 bytes)
-        let data: Vec<u8> = vec![
-            0x07,0x00,0x00,0x00, 0x04,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, // header (row_count=1)
-            0x04,0x00,0x00,0x00, 0x00,0x00, 0x01,0x00, 0x01,0x00, 0x07,0x00, 0x00,0x00, 0x00,0x00, // col1 header (type=4, nullable=0, col_count=1, col_name_len=1, type_name_len=7)
-            0x31,0x49,0x4e,0x54,0x45,0x47,0x45,0x52, 0x00, // col1 strings: "1" + "INTEGER" + \0
-            // Row data (18 bytes): marker=18, flags=0, rec_id=0, padding=0, col_off=12, val_size=4, val=1
-            0x12, 0x00, 0x00,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0x0c,0x00, 0x04,0x00, 0x01,0x00,0x00,0x00,
-        ];
-        let resp = ExecResponse::from_bytes(&data, ServerEncoding::Utf8).unwrap();
-        assert_eq!(resp.col_count, 1);
-        assert_eq!(resp.num_columns(), 1);
-        assert_eq!(resp.num_rows(), 1);
-        assert_eq!(resp.columns[0].name, "1");
-        assert_eq!(resp.columns[0].type_name, "INTEGER");
-        assert_eq!(resp.columns[0].type_code, 4);
-        assert_eq!(resp.rows[0].get_i32(0).unwrap(), 1);
-    }
-
-    #[test]
-    fn test_exec_response_select1_ope_no_null_term() {
-        // Actual OPE response from DM 8.1.3.62 - no \0 terminator (58 bytes)
-        let data: Vec<u8> = vec![
-            0x07, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // header (row_count=1)
-            0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-            0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, // col1 header (type=4, nullable=0, col_count=1, col_name_len=1)
-            // Strings: "1" + "INTEGER" (no \0 terminator!)
-            0x31, 0x49, 0x4e, 0x54, 0x45, 0x47, 0x45, 0x52,
-            // Row data: marker=18, flags=0, rec_id=0, padding=0, col_off=12, val_size=4, val=1
-            0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x01, 0x00,
-            0x00, 0x00,
-        ];
-        let resp = ExecResponse::from_bytes(&data, ServerEncoding::Utf8).unwrap();
-        assert_eq!(resp.col_count, 1);
-        assert_eq!(resp.num_columns(), 1);
-        assert_eq!(resp.num_rows(), 1);
-        assert_eq!(resp.columns[0].name, "1");
-        assert_eq!(resp.columns[0].type_name, "INTEGER");
-        assert_eq!(resp.columns[0].type_code, 4);
-        assert_eq!(resp.rows[0].get_i32(0).unwrap(), 1);
-    }
-
-    #[test]
-    fn test_exec_response_incomplete() {
-        let data = [0x00, 0x00, 0x00];
-        let result = ExecResponse::from_bytes(&data, ServerEncoding::Utf8);
-        assert!(matches!(result, Err(crate::error::Error::Incomplete)));
-    }
-
-    #[test]
-    fn test_exec_response_short_payload_dml() {
-        // INSERT/UPDATE/DELETE response with only 16-byte header (no column metadata).
-        // The affected row count must still be extracted from the header.
-        let data = [
-            0x07, 0x00, 0x00, 0x00, // sub_type
-            0x04, 0x00, 0x00, 0x00, // flags
-            0x00, 0x00, 0x00, 0x00, // reserved
-            0x01, 0x00, 0x00, 0x00, // row_count = 1 (affected rows)
-        ];
-        let resp = ExecResponse::from_bytes(&data, ServerEncoding::Utf8).unwrap();
-        assert_eq!(resp.row_count, 1);
-        assert_eq!(resp.col_count, 0);
-        assert_eq!(resp.num_columns(), 0);
-        assert_eq!(resp.num_rows(), 0);
-    }
-
-    #[test]
-    fn test_row_get_i32_null() {
-        let row = Row {
-            row_id: 0,
-            values: vec![None],
-        };
-        assert!(row.get_i32(0).is_err());
-        assert!(row.is_null(0));
-    }
-
-    #[test]
-    fn test_row_get_str_empty() {
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![])],
-        };
-        let result = row.get_str(0).unwrap();
-        assert_eq!(result, "");
-    }
+    Ok(Column {
+        name,
+        type_code: col_type,
+        type_name,
+        precision: precision.max(0) as u32,
+        scale: scale as i16,
+        nullable,
+        display_size: 0,
+        table_name,
+        schema_name,
+        lob_tab_id,
+        lob_col_id,
+    })
 }

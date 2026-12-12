@@ -27,13 +27,14 @@ impl RowExt for Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dameng_types::encoding::ServerEncoding;
 
     #[test]
     fn test_find_column() {
         let columns = vec![
             Column {
                 name: "ID".to_string(),
-                type_code: 4,
+                type_code: 7,
                 type_name: "INT".to_string(),
                 precision: 0,
                 scale: 0,
@@ -58,10 +59,7 @@ mod tests {
                 lob_col_id: 0,
             },
         ];
-        let row = Row {
-            row_id: 0,
-            values: vec![],
-        };
+        let row = Row::new(vec![], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         assert_eq!(row.find_column(&columns, "ID"), Some(0));
         assert_eq!(row.find_column(&columns, "name"), Some(1));
         assert_eq!(row.find_column(&columns, "NONEXIST"), None);
@@ -71,7 +69,7 @@ mod tests {
     fn test_get_by_name() {
         let columns = vec![Column {
             name: "ID".to_string(),
-            type_code: 4,
+            type_code: 7,
             type_name: "INT".to_string(),
             precision: 0,
             scale: 0,
@@ -82,10 +80,7 @@ mod tests {
             lob_tab_id: 0,
             lob_col_id: 0,
         }];
-        let row = Row {
-            row_id: 0,
-            values: vec![Some(vec![42, 0, 0, 0])],
-        };
+        let row = Row::new(vec![Some(vec![42, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         let val = row.get_by_name(&columns, "ID").unwrap();
         assert_eq!(val, dameng_types::DmValue::Int(42));
     }
@@ -93,10 +88,7 @@ mod tests {
     #[test]
     fn test_get_by_name_missing() {
         let columns = vec![];
-        let row = Row {
-            row_id: 0,
-            values: vec![],
-        };
+        let row = Row::new(vec![], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         assert!(row.get_by_name(&columns, "NOPE").is_none());
     }
 }

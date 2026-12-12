@@ -31,6 +31,9 @@ pub struct ConnectOptions {
     pub max_row_size: Option<i32>,
     /// Connection timeout.
     pub connect_timeout: Option<Duration>,
+    /// Per-operation read deadline (default 30 s). A read blocked past this
+    /// closes the connection and returns Error::Timeout.
+    pub read_timeout: Duration,
     /// Auto-commit mode (default: true).
     pub auto_commit: bool,
     /// Transaction isolation level (default: ReadCommitted).
@@ -51,6 +54,7 @@ impl ConnectOptions {
             ssl: false,
             max_row_size: None,
             connect_timeout: None,
+            read_timeout: Duration::from_secs(30),
             auto_commit: true,
             isolation_level: IsolationLevel::ReadCommitted,
         }
@@ -87,6 +91,11 @@ impl ConnectOptions {
     }
 
     /// Set the connection timeout.
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self

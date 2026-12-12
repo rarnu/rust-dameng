@@ -34,8 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rs = client.query("SELECT ID, NAME, AGE FROM EXAMPLE_USERS ORDER BY ID")?;
     for row in rs.iter() {
         let id = row.get_i32(0).ok().map(|v| format!("{}", v)).unwrap_or_default();
-        let name = row.get_str(0).ok().unwrap_or_default();
-        let age = row.get_i32(1).ok().map(|v| format!("{}", v)).unwrap_or_default();
+        let name = row.get_str(1).ok().unwrap_or_default();
+        let age = row.get_i32(2).ok().map(|v| format!("{}", v)).unwrap_or_default();
         println!("  ID={}, NAME={}, AGE={}", id, name, age);
     }
 

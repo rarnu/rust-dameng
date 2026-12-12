@@ -80,12 +80,19 @@ pub mod msg_type {
     pub const SET_ISOLATION: u8 = 52;
     /// OPTIMIZED_PREPARE_EXEC - Optimized prepare-and-execute path (client->server)
     pub const OPTIMIZED_PREPARE_EXEC: u8 = 91;
-    /// LOB_FREE - Free a LOB locator (client->server)
-    pub const LOB_FREE: u8 = 29;
-    /// LOB_GETLEN - Get LOB length (client->server)
-    pub const LOB_GETLEN: u8 = 31;
-    /// LOB_READ - Read LOB data chunk (client->server)
+    /// LOB_GETLEN - Get LOB length (client->server) — Dm_build_32 = 29 (zq.go:83-89)
+    pub const LOB_GETLEN: u8 = 29;
+    /// LOB_TRUNCATE - Truncate a LOB (client->server) — Dm_build_34 = 31.
+    /// NOTE: the old constant named LOB_GETLEN=31 actually sent LOBTRUNCATE,
+    /// making every off-row LOB read a destructive round-trip.
+    pub const LOB_TRUNCATE: u8 = 31;
+    /// LOB_READ - Read LOB data chunk (client->server) — Dm_build_35 = 32
     pub const LOB_READ: u8 = 32;
+    /// LOB_FREE - [DEAD] no LOBFREE message exists in the official driver;
+    /// server-side LOB state is reclaimed per transaction/session. Kept only
+    /// for API compatibility — do not use.
+    #[deprecated(note = "no LOBFREE opcode exists in the DM protocol; 29 is LOBGETLEN")]
+    pub const LOB_FREE: u8 = 29;
 }
 
 /// DM data type codes.

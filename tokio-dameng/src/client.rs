@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use bytes::BytesMut;
 use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
 use dameng_protocol::message::*;
-use dameng_types::encoding::ServerEncoding;
+use dameng_types::encoding::{decode_from_server, ServerEncoding};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_native_tls::{TlsConnector, TlsStream as TokioTlsStream};
@@ -20,7 +20,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
     match dm_value {
         dameng_types::DmValue::Int(i) => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -28,7 +28,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::BigInt(i) => dameng_protocol::message::BindParam {
             type_name: "BIGINT".to_string(),
-            type_code: 5,
+            type_code: 8,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -44,15 +44,15 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::TinyInt(i) => dameng_protocol::message::BindParam {
             type_name: "TINYINT".to_string(),
-            type_code: 2,
+            type_code: 5,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Float(f) => dameng_protocol::message::BindParam {
-            type_name: "FLOAT".to_string(),
-            type_code: 7,
+            type_name: "REAL".to_string(),
+            type_code: 10,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -60,7 +60,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Double(d) => dameng_protocol::message::BindParam {
             type_name: "DOUBLE".to_string(),
-            type_code: 8,
+            type_code: 11,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -68,7 +68,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Text(s) => dameng_protocol::message::BindParam {
             type_name: "VARCHAR".to_string(),
-            type_code: 3,
+            type_code: 2,
             precision: s.len() as i32,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -84,7 +84,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Boolean(b) => dameng_protocol::message::BindParam {
             type_name: "BIT".to_string(),
-            type_code: 1,
+            type_code: 3,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -92,7 +92,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Null => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -112,7 +112,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             } else {
                 "BLOB".to_string()
             },
-            type_code: if loc.is_clob { 14 } else { 13 },
+            type_code: if loc.is_clob { 19 } else { 12 },
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -120,7 +120,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Date(d) => dameng_protocol::message::BindParam {
             type_name: "DATE".to_string(),
-            type_code: 10,
+            type_code: 14,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -128,7 +128,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Time(t) => dameng_protocol::message::BindParam {
             type_name: "TIME".to_string(),
-            type_code: 11,
+            type_code: 15,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -136,7 +136,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         dameng_types::DmValue::Timestamp(ts) => dameng_protocol::message::BindParam {
             type_name: "TIMESTAMP".to_string(),
-            type_code: 12,
+            type_code: 16,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -152,7 +152,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
         },
         _ => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -166,6 +166,23 @@ use dameng_protocol::Row;
 enum Stream {
     Tcp(TcpStream),
     Tls(TokioTlsStream<TcpStream>),
+}
+
+impl Stream {
+    /// Force-close the socket so any blocked read fails immediately
+    /// (mirrors the Go driver's context-cancel → connection destruction).
+    async fn kill(&mut self) {
+        match self {
+            Stream::Tcp(s) => {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.shutdown().await;
+            }
+            Stream::Tls(s) => {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.shutdown().await;
+            }
+        }
+    }
 }
 
 impl AsyncRead for Stream {
@@ -229,13 +246,34 @@ pub struct Client {
     port: u16,
     handle: u32,
     challenge: Vec<u8>,
-    auto_commit: bool,
+    pub(crate) auto_commit: bool,
     /// Server encoding (1=UTF-8, 2=GB18030).
     pub server_encoding: ServerEncoding,
     /// Whether the server supports the extended LOB format (NewLobFlag).
     new_lob_flag: bool,
     /// Transaction isolation level.
     pub isolation_level: dameng_protocol::message::isolation::IsolationLevel,
+    /// True while a user transaction is open (after begin(), before
+    /// commit/rollback) — pool release uses it to reset the session.
+    pub(crate) in_trx: bool,
+    /// Per-operation read deadline (Go context-cancel semantics: expiry kills
+    /// the connection).
+    pub read_timeout: std::time::Duration,
+    /// Auto-increment/identity value from the most recent INSERT.
+    pub last_insert_id: i64,
+    /// Database timezone offset in minutes (LOGIN_RESPONSE header @40).
+    pub db_timezone: i16,
+    /// Negotiated protocol version (STARTUP_RESPONSE @48) — 8.1.2.x = 6.
+    pub server_msg_version: u16,
+    /// Server checksum mode (STARTUP_RESPONSE @45): 0 = XOR, 1 = CRC-32.
+    pub server_crc_mode: u8,
+    /// OUT-parameter raw values from the most recent CALL (header @32).
+    pub(crate) last_out_params: Vec<Option<Vec<u8>>>,
+    /// Per-row affected counts from the most recent batch execution.
+    pub last_update_counts: Vec<i64>,
+    /// Set by pool release when the connection was returned with an open
+    /// transaction; Pool::get() rolls back + restores auto-commit on checkout.
+    pub(crate) needs_reset: bool,
 }
 
 impl Client {
@@ -251,6 +289,15 @@ impl Client {
             server_encoding: ServerEncoding::Gb18030,
             new_lob_flag: false,
             isolation_level: dameng_protocol::message::isolation::IsolationLevel::ReadCommitted,
+            last_insert_id: 0,
+            db_timezone: 0,
+            last_out_params: Vec::new(),
+            server_msg_version: 0,
+            server_crc_mode: 0,
+            last_update_counts: Vec::new(),
+            in_trx: false,
+            needs_reset: false,
+            read_timeout: std::time::Duration::from_secs(30),
         }
     }
 
@@ -289,14 +336,15 @@ impl Client {
     /// Complete the authentication handshake after stream is established.
     async fn authenticate(&mut self, username: &str, password: &str) -> Result<()> {
         self.send_startup().await?;
-        let resp = self.read_startup_response().await?;
+        let (resp, startup_encoding) = self.read_startup_response().await?;
         self.challenge = resp.challenge.to_vec();
         self.state = State::Authenticating;
 
         self.send_login(username, password).await?;
-        let login_resp = self.read_login_response().await?;
-        // Save server encoding from LOGIN_RESPONSE (1=UTF-8, 2=GB18030)
-        self.server_encoding = ServerEncoding::from_protocol_value(login_resp.encoding);
+        let (login_resp, _area) = self.read_login_response().await?;
+        // Session encoding comes from the STARTUP response, not the login one.
+        self.server_encoding = startup_encoding;
+        self.db_timezone = login_resp.db_timezone;
         if !login_resp.username.is_empty() {
             self.state = State::Ready;
             log::info!("Connected to Dameng as {} on {}", login_resp.username, login_resp.server_name);
@@ -336,7 +384,7 @@ impl Client {
         Ok(())
     }
 
-    async fn read_startup_response(&mut self) -> Result<StartupResponse> {
+    async fn read_startup_response(&mut self) -> Result<(StartupResponse, ServerEncoding)> {
         let (frame, payload) = self.read_message().await?;
         if frame.msg_type != STARTUP_RESPONSE && frame.msg_type != ACK {
             return Err(Error::ConnectionFailed(format!(
@@ -344,17 +392,24 @@ impl Client {
                 frame.msg_type
             )));
         }
-        StartupResponse::from_bytes(&payload, frame.response_code).map_err(|e| Error::Protocol(e))
+        let resp = StartupResponse::from_wire(&frame.header_area, &payload, frame.response_code)
+            .map_err(|e| Error::Protocol(e))?;
+        // Session encoding: server-declared value in the STARTUP_RESPONSE
+        // header @28 (authoritative, zq.go:2771) — not a login payload byte.
+        self.server_msg_version = resp.msg_version;
+        self.server_crc_mode = resp.crc_mode;
+        Ok((resp, ServerEncoding::from_protocol_value(frame.server_encoding)))
     }
 
     async fn send_login(&mut self, username: &str, password: &str) -> Result<()> {
         let login = LoginMessage::new(username, password, &self.host);
-        let frame_data = login.encode_frame(&self.challenge, self.isolation_level);
+        let client_tz: i16 = (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
+        let frame_data = login.encode_frame(&self.challenge, self.isolation_level, client_tz);
         self.write_all(&frame_data).await?;
         Ok(())
     }
 
-    async fn read_login_response(&mut self) -> Result<LoginResponse> {
+    async fn read_login_response(&mut self) -> Result<(LoginResponse, [u8; 44])> {
         let (frame, payload) = self.read_message().await?;
         if frame.msg_type != LOGIN_RESPONSE && frame.msg_type != ACK {
             return Err(Error::ConnectionFailed(format!(
@@ -362,7 +417,11 @@ impl Client {
                 frame.msg_type
             )));
         }
-        LoginResponse::from_bytes(&payload).map_err(|e| Error::Protocol(e))
+        // DbTimezone: header @40 i16 (minutes) — zq.go:2143 Dm_build_450.
+        let db_tz = i16::from_le_bytes([frame.header_area[20], frame.header_area[21]]);
+        let resp = LoginResponse::from_bytes_with_tz(&payload, db_tz)
+            .map_err(|e| Error::Protocol(e))?;
+        Ok((resp, frame.header_area))
     }
 
     /// Begin a new transaction by first committing any pending changes,
@@ -371,11 +430,8 @@ impl Client {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
-        // Commit any pending changes before starting a new transaction
-        if self.auto_commit {
-            self.do_commit().await?;
-        }
         self.auto_commit = false;
+        self.in_trx = true;
         Ok(())
     }
 
@@ -531,7 +587,7 @@ impl Client {
 
         let bind_params = self.clear_off_row_placeholders(params);
         let bind_exec2 = BindExec2Message::new(false, false, bind_params);
-        self.write_all(&build_message(BIND_EXEC2, stmt_id, &bind_exec2.encode_payload())).await?;
+        self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
         let rs = self.read_exec_response().await?;
 
@@ -540,6 +596,58 @@ impl Client {
         }
 
         Ok(rs.total_row_count)
+    }
+
+    /// ExecuteBatch (a.go:401-455): one prepare + one BIND_EXEC2 carrying
+    /// `rows.len()` value blocks; returns per-row affected counts from the
+    /// response payload (flags bit0, zq.go:1318-1335). Off-row values are not
+    /// supported in batch mode — use single executes for those (Go splits the
+    /// batch the same way, a.go:414-440).
+    pub async fn execute_batch(
+        &mut self,
+        sql: &str,
+        rows: Vec<Vec<dameng_protocol::message::BindParam>>,
+    ) -> Result<Vec<i64>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !matches!(self.state, State::Ready) {
+            return Err(Error::NotConnected);
+        }
+
+        let stmt_id = self.handle;
+        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
+        self.read_message().await?;
+
+        // Prepare once (EXEC type 5) — the server infers parameter types.
+        let exec = ExecMessage::new(sql, 0);
+        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
+        let (exec_frame, exec_payload) = self.read_message().await?;
+        if exec_frame.response_code < 0 {
+            return Err(Error::QueryFailed(format!(
+                "prepare failed: code={} payload={}",
+                exec_frame.response_code,
+                String::from_utf8_lossy(&exec_payload)
+            )));
+        }
+
+        // One BIND_EXEC2 with batchCount = rows.len(); descriptors from row 0.
+        let mut msg = BindExec2Message::new(self.auto_commit, false, Vec::new());
+        msg.batch_rows = rows;
+        self.write_all(&msg.encode_frame(stmt_id)).await?;
+
+        let rs = self.read_exec_response().await?;
+
+        if self.auto_commit {
+            self.do_commit().await?;
+        }
+
+        if rs.last_insert_id != 0 {
+            self.last_insert_id = rs.last_insert_id;
+        }
+        // per-row counts were captured by read_exec_response
+
+        Ok(self.last_update_counts.clone())
     }
 
     /// Execute SELECT with bound params — does NOT commit.
@@ -681,13 +789,15 @@ impl Client {
 
         let bind_params = self.clear_off_row_placeholders(params);
         let bind_exec2 = BindExec2Message::new(self.auto_commit, has_result_set, bind_params);
-        self.write_all(&build_message(BIND_EXEC2, stmt_id, &bind_exec2.encode_payload())).await?;
+        self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
+
+        let rs = self.read_exec_response().await?;
 
         if self.auto_commit && !has_result_set {
             self.do_commit().await?;
         }
 
-        self.read_exec_response().await
+        Ok(rs)
     }
 
     /// Execute a SQL statement and return the number of affected rows.
@@ -703,8 +813,9 @@ impl Client {
         self.read_message().await?;
 
         let exec = ExecMessage::new(sql, 0);
-        let exec_payload = exec.encode_payload();
-        self.write_all(&build_message(OPTIMIZED_PREPARE_EXEC, 0, &exec_payload)).await?;
+        let frame_bytes =
+            dameng_protocol::message::exec::encode_ope_frame(0, self.auto_commit, false, &exec.encode_payload());
+        self.write_all(&frame_bytes).await?;
 
         // Parse the response to get actual affected row count
         let rs = self.read_exec_response().await?;
@@ -730,8 +841,9 @@ impl Client {
 
         // Use OPE(91) for SELECT — returns ACK with inline EXEC_RESPONSE data
         let exec = ExecMessage::new(sql, 0);
-        let exec_payload = exec.encode_payload();
-        self.write_all(&build_message(OPTIMIZED_PREPARE_EXEC, 0, &exec_payload)).await?;
+        let frame_bytes =
+            dameng_protocol::message::exec::encode_ope_frame(0, self.auto_commit, true, &exec.encode_payload());
+        self.write_all(&frame_bytes).await?;
         self.read_exec_response().await
     }
 
@@ -770,8 +882,13 @@ impl Client {
             )));
         }
 
-        let fetch_resp = FetchResponse::from_bytes(&payload, self.server_encoding)
-            .map_err(|e| Error::Protocol(e))?;
+        let fetch_resp = FetchResponse::from_wire(
+            &frame.header_area,
+            &payload,
+            &result_set.columns,
+            self.server_encoding,
+        )
+        .map_err(|e| Error::Protocol(e))?;
 
         result_set.rows.extend(fetch_resp.rows);
         result_set.total_row_count = fetch_resp.total_row_count as u64;
@@ -826,6 +943,7 @@ impl Client {
     pub async fn commit(&mut self) -> Result<()> {
         self.do_commit().await?;
         self.auto_commit = true;
+        self.in_trx = false;
         // COMMIT may also invalidate the server-side statement handle.
         // Reset to 0 so the next execute() will allocate a fresh one.
         self.handle = 0;
@@ -834,6 +952,7 @@ impl Client {
 
     /// Rollback the current transaction and re-enable auto-commit.
     pub async fn rollback(&mut self) -> Result<()> {
+        self.in_trx = false;
         let rollback = RollbackMessage;
         let payload = rollback.encode_payload();
         self.write_all(&build_message(ROLLBACK, self.handle, &payload)).await?;
@@ -899,37 +1018,56 @@ impl Client {
                     payload.get(15).copied().unwrap_or(0),
                 ]) as usize;
                 if msg_len > 0 && payload.len() >= 16 + msg_len {
-                    error_detail = format!(
-                        "{}: {}",
-                        frame.response_code,
-                        String::from_utf8_lossy(&payload[16..16 + msg_len])
-                    );
+                    let msg = decode_error_msg(self.server_encoding, &payload[16..16 + msg_len]);
+                    error_detail = format!("{}: {}", frame.response_code, msg);
                 }
             }
             return Err(Error::QueryFailed(error_detail));
         }
 
+        if frame.msg_type == ACK && payload.is_empty() {
+            // DML: empty ACK — affected rows in header @24, and for
+            // update_count == 1 the generated identity value in rowid@43
+            // (dm_build_334: flags bit1 clear → lastInsertId = rowid).
+            let affected = frame.update_count;
+            let info = dameng_protocol::message::response::ExecRetInfo::parse(&frame.header_area)
+                .unwrap_or_default();
+            let last_id = if info.flags & 0x02 == 0 && info.update_count == 1 {
+                info.row_id
+            } else {
+                0
+            };
+            self.last_insert_id = last_id;
+            let mut rs = ResultSet::with_data(Vec::new(), Vec::new(), 0, affected);
+            rs.last_insert_id = last_id;
+            return Ok(rs);
+        }
+
         // Helper to convert ExecResponse into ResultSet
-        let parse_rows = |payload: &[u8]| -> Result<ResultSet> {
-            let resp = ExecResponse::from_bytes(payload, self.server_encoding)?;
+        let mut parse_rows = |payload: &[u8], header_area: &[u8; 44]| -> Result<ResultSet> {
+            let resp = ExecResponse::from_wire(header_area, payload, self.server_encoding)?;
             let rows: Vec<Row> = resp.rows;
-            Ok(ResultSet::with_data(
-                resp.columns,
-                rows,
-                0,
-                resp.row_count as u64,
-            ))
+            let total = if resp.col_count == 0 {
+                resp.update_count as u64
+            } else if resp.row_count > 0 {
+                resp.row_count as u64
+            } else {
+                rows.len() as u64
+            };
+            let mut rs = ResultSet::with_data(resp.columns, rows, 0, total);
+            rs.last_insert_id = resp.last_insert_id;
+            self.last_insert_id = resp.last_insert_id;
+            self.last_out_params = resp.out_params.clone();
+            self.last_update_counts = resp.update_counts.clone();
+            Ok(rs)
         };
 
         if frame.msg_type == ACK {
             // OPE (type 91) returns ACK with inline row data in payload
-            if payload.is_empty() {
-                return Ok(ResultSet::new());
-            }
-            return parse_rows(&payload);
+            return parse_rows(&payload, &frame.header_area);
         }
         if frame.msg_type == EXEC_RESPONSE || frame.msg_type == 160 {
-            return parse_rows(&payload);
+            return parse_rows(&payload, &frame.header_area);
         }
         Err(Error::ConnectionFailed(format!(
             "unexpected response msg_type={}",
@@ -938,6 +1076,26 @@ impl Client {
     }
 
     async fn read_message(&mut self) -> Result<(Frame, Vec<u8>)> {
+        let read_timeout = self.read_timeout;
+        let fut = self.read_message_inner();
+        match tokio::time::timeout(read_timeout, fut).await {
+            Ok(r) => r,
+            Err(_) => {
+                // Mirror the Go driver's context-cancel: destroy the
+                // connection so later calls fail fast instead of hanging.
+                // (timeout() consumed the inner future, so `self` is free.)
+                if let Some(s) = self.stream.as_mut() {
+                    s.kill().await;
+                }
+                self.state = State::Closed;
+                Err(Error::Timeout(format!(
+                    "read timed out after {read_timeout:?} (connection closed)"
+                )))
+            }
+        }
+    }
+
+    async fn read_message_inner(&mut self) -> Result<(Frame, Vec<u8>)> {
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
         let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + 4096);
 
@@ -1013,8 +1171,8 @@ impl Client {
             return Err(Error::NotConnected);
         }
 
-        // Step 1: Get LOB length via LOBGETLEN (msg_type=31)
-        let getlen_msg = lob::LobGetLenMessage::new(locator.clone());
+        // Step 1: Get LOB length via LOBGETLEN (msg 29 — zq.go:1895-1928).
+        let getlen_msg = LobGetLenMessage::new(locator.clone());
         let getlen_payload = getlen_msg.encode_payload(self.new_lob_flag);
         self.write_all(&build_message(LOB_GETLEN, self.handle, &getlen_payload)).await?;
         let (getlen_frame, getlen_resp_payload) = self.read_message().await?;
@@ -1024,75 +1182,57 @@ impl Client {
                 getlen_frame.response_code, getlen_frame.msg_type
             )));
         }
-        let getlen_resp = lob::LobGetLenResponse::from_bytes(&getlen_resp_payload)
-            .map_err(|e| Error::Protocol(e))?;
+        let getlen_resp = LobGetLenResponse::from_bytes(&getlen_resp_payload)?;
         let total_len = getlen_resp.length as usize;
 
         if total_len == 0 {
             return Ok(vec![]);
         }
 
-        // Apply new_blob_id from server if provided (matching Go driver)
-        let mut cur_locator = locator.clone();
-        if let Some(new_id) = getlen_resp.new_blob_id {
-            // Update blob_id in the raw NBLOB_HEAD (offset 1, 8 bytes)
-            if cur_locator.raw.len() >= 9 {
-                cur_locator.raw[1..9].copy_from_slice(&new_id.to_le_bytes());
-            }
-        }
-        cur_locator.init_cursor();
-
-        // Step 2: Read LOB data in chunks via LOBREAD (msg_type=32)
-        // Max chunk: 16384 bytes for BLOB, 8192 chars for CLOB
-        let max_chunk: usize = if locator.is_clob { 8192 } else { 16384 };
+        // Step 2: chunked LOBREAD (msg 32) — Go chunk sizes 32000/16000.
+        let max_chunk = if locator.is_clob { 16000 } else { 32000 };
 
         let mut result = Vec::with_capacity(total_len);
         let mut position: i32 = 0;
+        let mut cur_locator = locator.clone();
+        cur_locator.init_cursor();
 
         while (position as usize) < total_len {
             let remaining = total_len - position as usize;
             let chunk_size = std::cmp::min(remaining, max_chunk) as i32;
 
-            // Send LOBREAD
-            let read_msg = lob::LobReadMessage::new(
-                cur_locator.clone(),
-                position,
-                chunk_size,
-                self.new_lob_flag,
-            );
+            let read_msg =
+                LobReadMessage::new(cur_locator.clone(), position, chunk_size, self.new_lob_flag);
             let read_payload = read_msg.encode_payload();
             self.write_all(&build_message(LOB_READ, self.handle, &read_payload)).await?;
             let (read_frame, read_resp_payload) = self.read_message().await?;
             if read_frame.response_code < 0 {
                 return Err(Error::QueryFailed(format!(
                     "LOBREAD failed at pos {}: code={} type={}",
-                    position,
-                    read_frame.response_code,
-                    read_frame.msg_type
+                    position, read_frame.response_code, read_frame.msg_type
                 )));
             }
-            let read_resp = lob::LobReadResponse::from_bytes(&read_resp_payload)
-                .map_err(|e| Error::Protocol(e))?;
+            let read_resp = LobReadResponse::from_bytes(&read_resp_payload)?;
 
             if read_resp.data.is_empty() {
                 break;
             }
 
-            result.extend_from_slice(&read_resp.data);
-
-            // For CLOB: advance by character count (charLen if available)
-            if locator.is_clob && read_resp.char_len > 0 {
-                position += read_resp.char_len as i32;
+            if locator.is_clob {
+                let decoded = decode_from_server(self.server_encoding, &read_resp.data);
+                result.extend_from_slice(decoded.as_bytes());
+                let chars = decoded.chars().count() as i32;
+                position += if read_resp.char_len > 0 {
+                    read_resp.char_len as i32
+                } else {
+                    chars
+                };
             } else {
+                result.extend_from_slice(&read_resp.data);
                 position += read_resp.data.len() as i32;
             }
 
-            // Update cursor state from response for next LOBREAD
-            cur_locator.update_cursor(
-                read_resp.cur_file_id,
-                read_resp.cur_page_no,
-                read_resp.total_offset,
-            );
+            cur_locator.update_cursor(read_resp.cur_file_id, read_resp.cur_page_no, read_resp.total_offset);
 
             if read_resp.read_over {
                 break;
@@ -1102,27 +1242,10 @@ impl Client {
         Ok(result)
     }
 
-    /// Free a LOB locator on the server via LOBFREE (msg_type=29).
-    ///
-    /// After reading a LOB's data, this releases the server-side LOB handle.
-    /// This is especially important for long-lived connections where LOB
-    /// handles could accumulate on the server.
-    pub async fn free_lob(&mut self, locator: &dameng_types::LobLocator) -> Result<()> {
-        if !matches!(self.state, State::Ready) {
-            return Err(Error::NotConnected);
-        }
-
-        let free_msg = lob::LobFreeMessage::new(locator.clone());
-        let free_payload = free_msg.encode_payload(self.new_lob_flag);
-        self.write_all(&build_message(LOB_FREE, self.handle, &free_payload)).await?;
-        let (free_frame, _) = self.read_message().await?;
-        if free_frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "LOBFREE failed: code={} type={}",
-                free_frame.response_code, free_frame.msg_type
-            )));
-        }
-
+    /// [DEPRECATED] No LOBFREE message exists in the official DM protocol.
+    /// Server-side LOB state is reclaimed per transaction/session.
+    #[deprecated(note = "no LOBFREE opcode exists in the DM protocol")]
+    pub async fn free_lob(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
         Ok(())
     }
 
@@ -1171,6 +1294,7 @@ impl Drop for Client {
         self.state = State::Closed;
     }
 }
+
 
 pub(crate) fn build_message(msg_type: u8, handle: u32, payload: &[u8]) -> Vec<u8> {
     let frame = Frame::new(msg_type, handle, payload.len() as i32);

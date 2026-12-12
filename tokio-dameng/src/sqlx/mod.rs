@@ -43,7 +43,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
     match value {
         dameng_types::DmValue::Int(i) => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -51,7 +51,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::BigInt(i) => dameng_protocol::message::BindParam {
             type_name: "BIGINT".to_string(),
-            type_code: 5,
+            type_code: 8,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -67,7 +67,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::TinyInt(i) => dameng_protocol::message::BindParam {
             type_name: "TINYINT".to_string(),
-            type_code: 2,
+            type_code: 5,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -75,7 +75,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Float(f) => dameng_protocol::message::BindParam {
             type_name: "FLOAT".to_string(),
-            type_code: 7,
+            type_code: 10,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -83,7 +83,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Double(d) => dameng_protocol::message::BindParam {
             type_name: "DOUBLE".to_string(),
-            type_code: 8,
+            type_code: 11,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -91,7 +91,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Text(s) => dameng_protocol::message::BindParam {
             type_name: "VARCHAR".to_string(),
-            type_code: 3,
+            type_code: 2,
             precision: s.len() as i32,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -107,7 +107,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Boolean(b) => dameng_protocol::message::BindParam {
             type_name: "BIT".to_string(),
-            type_code: 1,
+            type_code: 3,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -115,7 +115,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Null => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -135,7 +135,7 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             } else {
                 "BLOB".to_string()
             },
-            type_code: if loc.is_clob { 14 } else { 13 },
+            type_code: if loc.is_clob { 19 } else { 12 },
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
@@ -143,21 +143,21 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         },
         dameng_types::DmValue::Date(d) => dameng_protocol::message::BindParam {
             type_name: "DATE".to_string(),
-            type_code: 10,
+            type_code: 14,
             precision: 0, scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(d.format("%Y-%m-%d").to_string().into_bytes()),
         },
         dameng_types::DmValue::Time(t) => dameng_protocol::message::BindParam {
             type_name: "TIME".to_string(),
-            type_code: 11,
+            type_code: 15,
             precision: 0, scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(t.format("%H:%M:%S").to_string().into_bytes()),
         },
         dameng_types::DmValue::Timestamp(ts) => dameng_protocol::message::BindParam {
             type_name: "TIMESTAMP".to_string(),
-            type_code: 12,
+            type_code: 16,
             precision: 0, scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),

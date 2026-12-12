@@ -49,74 +49,72 @@ pub enum DmValueType {
 impl DmValueType {
     /// Create a DmValueType from a DM type code.
     pub fn from_type_code(code: i32) -> Option<Self> {
+        // Wire type codes — authoritative table in dm8/zzn.go:64-146.
         match code {
-            1 => Some(DmValueType::BIT),
-            2 => Some(DmValueType::TINYINT),
-            3 => Some(DmValueType::VARCHAR),
-            4 => Some(DmValueType::INT),
-            5 => Some(DmValueType::BIGINT),
+            0 => Some(DmValueType::CHAR),
+            1 => Some(DmValueType::VARCHAR2),
+            2 => Some(DmValueType::VARCHAR),
+            3 => Some(DmValueType::BIT),
+            5 => Some(DmValueType::TINYINT),
             6 => Some(DmValueType::SMALLINT),
-            7 => Some(DmValueType::FLOAT),
-            8 => Some(DmValueType::DOUBLE),
+            7 => Some(DmValueType::INT),
+            8 => Some(DmValueType::BIGINT),
             9 => Some(DmValueType::DECIMAL),
-            10 => Some(DmValueType::DATE),
-            11 => Some(DmValueType::TIME),
-            12 => Some(DmValueType::TIMESTAMP),
-            13 => Some(DmValueType::BLOB),
-            14 => Some(DmValueType::CLOB),
-            15 => Some(DmValueType::INTERVAL),
-            16 => Some(DmValueType::CHAR),
+            10 => Some(DmValueType::REAL),
+            11 => Some(DmValueType::DOUBLE),
+            12 => Some(DmValueType::BLOB),
+            13 => Some(DmValueType::BOOLEAN),
+            14 => Some(DmValueType::DATE),
+            15 => Some(DmValueType::TIME),
+            16 => Some(DmValueType::DATETIME),
             17 => Some(DmValueType::BINARY),
             18 => Some(DmValueType::VARBINARY),
-            20 => Some(DmValueType::NUMERIC),
-            21 => Some(DmValueType::BOOLEAN),
-            22 => Some(DmValueType::DATETIME),
-            23 => Some(DmValueType::VARCHAR2),
-            24 => Some(DmValueType::DATETIME2),
-            25 => Some(DmValueType::TIME_TZ),
-            26 => Some(DmValueType::DATETIME_TZ),
-            27 => Some(DmValueType::INTERVAL_YM),
-            28 => Some(DmValueType::INTERVAL_DT),
-            29 => Some(DmValueType::RAW),
-            30 => Some(DmValueType::DATETIME2_TZ),
-            31 => Some(DmValueType::REAL),
+            19 => Some(DmValueType::CLOB),
+            20 => Some(DmValueType::INTERVAL_YM),
+            21 => Some(DmValueType::INTERVAL_DT),
+            22 => Some(DmValueType::TIME_TZ),
+            23 => Some(DmValueType::DATETIME_TZ),
+            24 => Some(DmValueType::INT),     // XDEC_INT32
+            25 => Some(DmValueType::BIGINT),  // XDEC_INT64
+            26 => Some(DmValueType::DATETIME2),
+            27 => Some(DmValueType::DATETIME2_TZ),
             _ => None,
         }
     }
 
-    /// Get the DM type code for this value type.
+    /// Get the wire type code for this value type (dm8/zzn.go).
     pub fn type_code(self) -> i32 {
         match self {
-            DmValueType::BIT => 1,
-            DmValueType::TINYINT => 2,
-            DmValueType::VARCHAR => 3,
-            DmValueType::INT => 4,
-            DmValueType::BIGINT => 5,
+            DmValueType::CHAR => 0,
+            DmValueType::VARCHAR2 => 1,
+            DmValueType::VARCHAR => 2,
+            DmValueType::BIT => 3,
+            DmValueType::TINYINT => 5,
             DmValueType::SMALLINT => 6,
-            DmValueType::FLOAT => 7,
-            DmValueType::DOUBLE => 8,
+            DmValueType::INT => 7,
+            DmValueType::BIGINT => 8,
             DmValueType::DECIMAL => 9,
-            DmValueType::DATE => 10,
-            DmValueType::TIME => 11,
-            DmValueType::TIMESTAMP => 12,
-            DmValueType::BLOB => 13,
-            DmValueType::CLOB => 14,
-            DmValueType::INTERVAL => 15,
-            DmValueType::CHAR => 16,
+            DmValueType::REAL => 10,
+            DmValueType::DOUBLE => 11,
+            DmValueType::BLOB => 12,
+            DmValueType::BOOLEAN => 13,
+            DmValueType::DATE => 14,
+            DmValueType::TIME => 15,
+            DmValueType::DATETIME => 16,
+            DmValueType::TIMESTAMP => 16,   // alias for DATETIME
             DmValueType::BINARY => 17,
             DmValueType::VARBINARY => 18,
-            DmValueType::NUMERIC => 20,
-            DmValueType::BOOLEAN => 21,
-            DmValueType::DATETIME => 22,
-            DmValueType::VARCHAR2 => 23,
-            DmValueType::DATETIME2 => 24,
-            DmValueType::TIME_TZ => 25,
-            DmValueType::DATETIME_TZ => 26,
-            DmValueType::INTERVAL_YM => 27,
-            DmValueType::INTERVAL_DT => 28,
-            DmValueType::RAW => 29,
-            DmValueType::DATETIME2_TZ => 30,
-            DmValueType::REAL => 31,
+            DmValueType::CLOB => 19,
+            DmValueType::INTERVAL_YM => 20,
+            DmValueType::INTERVAL_DT => 21,
+            DmValueType::TIME_TZ => 22,
+            DmValueType::DATETIME_TZ => 23,
+            DmValueType::DATETIME2 => 26,
+            DmValueType::DATETIME2_TZ => 27,
+            DmValueType::NUMERIC => 9,      // alias for DECIMAL
+            DmValueType::INTERVAL => 20,
+            DmValueType::RAW => 18,
+            DmValueType::FLOAT => 11,
         }
     }
 
@@ -950,7 +948,9 @@ pub fn parse_output_param_value(bytes: &[u8], type_code: i32) -> Option<DmValue>
     decode_value(ty, bytes, None)
 }
 
-/// Decode DM binary DECIMAL format (matches Go driver dm_go/o.go decodeDecimal).
+/// Decode DM binary DECIMAL format (matches Go driver dm8/o.go decodeDecimal).
+/// Cell: [flag u8][digit-pair bytes...]; flag bit7 = sign; exp = flag - 0xC1
+/// (positive) / 0x3E - flag (negative); weight = exp*2 - (len(digits)-2).
 fn decode_dm_binary_decimal(data: &[u8]) -> Option<rust_decimal::Decimal> {
     const FLAG_ZERO: u8 = 0x80;
     const FLAG_POSITIVE: i32 = 0xC1;
@@ -964,26 +964,38 @@ fn decode_dm_binary_decimal(data: &[u8]) -> Option<rust_decimal::Decimal> {
     if data[0] == FLAG_ZERO || data.len() == 1 {
         return Some(rust_decimal::Decimal::ZERO);
     }
-    let sign: i32 = if data[0] & FLAG_ZERO != 0 { 1 } else { -1 };
+    let positive = data[0] & FLAG_ZERO != 0;
     let flag = data[0] as i32;
-    let _exp = if sign > 0 { flag - FLAG_POSITIVE } else { FLAG_NEGTIVE - flag };
+    let exp = if positive { flag - FLAG_POSITIVE } else { FLAG_NEGTIVE - flag };
     let mut sf = String::new();
     for &b in &data[1..] {
-        let digit = if sign > 0 {
+        let digit = if positive {
             b as i32 - NUM_POSITIVE
         } else {
             NUM_NEGTIVE - b as i32
         };
-        if digit < 0 || digit > 99 {
+        if !(0..=99).contains(&digit) {
             break;
         }
-        sf.push_str(&format!("{:02}", digit));
+        if digit < 10 {
+            sf.push('0');
+        }
+        sf.push_str(&digit.to_string());
     }
     if sf.is_empty() {
         return None;
     }
-    let int_val: i64 = sf.parse().ok()?;
-    Some(rust_decimal::Decimal::from_i128_with_scale(int_val as i128, 0))
+    // weight = exp*2 - (len(digits) - 2) — decimal point position vs digits
+    let weight = exp * 2 - (sf.len() as i32 - 2);
+    let int_val: i128 = sf.parse().ok()?;
+    let scale: u32 = if weight < 0 { (-weight) as u32 } else { 0 };
+    let magnitude = if weight < 0 {
+        int_val
+    } else {
+        int_val * 10i128.pow(weight as u32)
+    };
+    let d = rust_decimal::Decimal::from_i128_with_scale(magnitude, scale);
+    Some(if positive { d } else { -d })
 }
 
 /// Decode DM protocol bytes to a Rust value.
@@ -1144,87 +1156,61 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
         | DmValueType::DATETIME2_TZ
         | DmValueType::INTERVAL_YM
         | DmValueType::INTERVAL_DT => {
-            // DM stores DATE/TIME/TIMESTAMP/INTERVAL as binary:
-            // DATE: 7 bytes (year:2BE, month:1, day:1, hour:1, min:1, sec:1)
-            // TIME: 6+ bytes (hour:1, min:1, sec:1, nanosec:4BE)
-            // TIMESTAMP: 11 bytes (year:2BE, month:1, day:1, hour:1, min:1, sec:1, nanosec:4BE)
-            // If data is valid UTF-8 text, pass through as Text.
-            // Otherwise decode binary to typed chrono variants.
-            if let Ok(s) = String::from_utf8(data.to_vec()) {
-                return Some(DmValue::Text(s));
-            }
-            // Binary decode for TIMESTAMP / DATETIME
-            if ty == DmValueType::TIMESTAMP || ty == DmValueType::DATETIME || ty == DmValueType::DATETIME2 {
-                // Try 11-byte OPE format
-                if data.len() >= 11 {
-                    let year = u16::from_be_bytes([data[0], data[1]]) as i32;
-                    let month = data[2] as u32;
-                    let day = data[3] as u32;
-                    let hour = data[4] as u32;
-                    let min = data[5] as u32;
-                    let sec = data[6] as u32;
-                    let nano = u32::from_be_bytes([data[7], data[8], data[9], data[10]]);
-                    if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day)
-                        .and_then(|d| d.and_hms_nano_opt(hour, min, sec, nano))
-                    { return Some(DmValue::Timestamp(d)); }
+            // Packed temporal cells (h.go dmdtDecodeFast): DATE=3B, TIME=5B,
+            // DATETIME=8B, DATETIME2=9B, TZ variants +2B. Decode binary FIRST —
+            // packed bytes must never fall through to a UTF-8 text guess.
+            let packed: Option<DmValue> = match data.len() {
+                3 => {
+                    let year = (i32::from(u16::from_le_bytes([data[0], data[1]])) & 0x7FFF).into();
+                    let month = (((data[1] >> 7) & 0x1) as u32) + (((data[2] & 0x07) as u32) << 1);
+                    let day = (((data[2] & 0xF8) >> 3) & 0x1F) as u32;
+                    chrono::NaiveDate::from_ymd_opt(year, month, day).map(DmValue::Date)
                 }
-                // Try 8-byte DM row format
-                if data.len() >= 8 {
-                    let year = i32::from(i16::from_le_bytes([data[0], data[1]])) & 0x7FFF;
-                    let month = ((data[1] as u32 >> 7) & 0x1) + ((data[2] as u32 & 0x07) << 1);
-                    let day = ((data[2] as u32 & 0xF8) >> 3) & 0x1F;
-                    let hour = data[3] as u32 & 0x1F;
-                    let min = ((data[3] as u32 >> 5) & 0x07) + ((data[4] as u32 & 0x07) << 3);
-                    let sec = ((data[4] as u32 >> 3) & 0x1F) + ((data[5] as u32 & 0x01) << 5);
-                    let nano = (((data[5] as u32 >> 1) & 0x7F) + ((data[6] as u32 & 0xFF) << 7) + ((data[7] as u32 & 0x1F) << 15)) * 1000;
-                    if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day)
-                        .and_then(|d| d.and_hms_nano_opt(hour, min, sec, nano))
-                    { return Some(DmValue::Timestamp(d)); }
+                5 => {
+                    let hour = (data[0] & 0x1F) as u32;
+                    let minute = (((data[0] >> 5) & 0x07) + ((data[1] & 0x07) << 3)) as u32;
+                    let second = (((data[1] >> 3) & 0x1f) + ((data[2] & 0x01) << 5)) as u32;
+                    let nano = ((((data[2] >> 1) & 0x7f) as u32)
+                        + (((data[3] & 0xff) as u32) << 7)
+                        + (((data[4] & 0x1F) as u32) << 15))
+                        * 1000;
+                    chrono::NaiveTime::from_hms_nano_opt(hour, minute, second, nano).map(DmValue::Time)
                 }
-                None
-            } else if ty == DmValueType::DATE {
-                // Try 3-byte DM row format first (DATE_PREC = 3)
-                if data.len() >= 3 && data.len() < 7 {
-                    let year = i32::from(i16::from_le_bytes([data[0], data[1]])) & 0x7FFF;
-                    let month = ((data[1] as u32 >> 7) & 0x1) + ((data[2] as u32 & 0x07) << 1);
-                    let day = ((data[2] as u32 & 0xF8) >> 3) & 0x1F;
-                    if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
-                        return Some(DmValue::Date(d));
-                    }
+                8 | 10 => {
+                    let year = (i32::from(u16::from_le_bytes([data[0], data[1]])) & 0x7FFF).into();
+                    let month = (((data[1] >> 7) & 0x1) as u32) + (((data[2] & 0x07) as u32) << 1);
+                    let day = (((data[2] & 0xF8) >> 3) & 0x1F) as u32;
+                    let hour = (data[3] & 0x1F) as u32;
+                    let minute = (((data[3] >> 5) & 0x07) + ((data[4] & 0x07) << 3)) as u32;
+                    let second = (((data[4] >> 3) & 0x1f) + ((data[5] & 0x01) << 5)) as u32;
+                    let nano = ((((data[5] >> 1) & 0x7f) as u32)
+                        + (((data[6] & 0x00ff) as u32) << 7)
+                        + (((data[7] & 0x1F) as u32) << 15))
+                        * 1000;
+                    chrono::NaiveDate::from_ymd_opt(year, month, day)
+                        .and_then(|d| d.and_hms_nano_opt(hour, minute, second, nano))
+                        .map(DmValue::Timestamp)
                 }
-                if data.len() >= 7 {
-                    let year = u16::from_be_bytes([data[0], data[1]]) as i32;
-                    let month = data[2] as u32;
-                    let day = data[3] as u32;
-                    if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day) { return Some(DmValue::Date(d)); }
+                9 | 11 => {
+                    let year = (i32::from(u16::from_le_bytes([data[0], data[1]])) & 0x7FFF).into();
+                    let month = (((data[1] >> 7) & 0x1) as u32) + (((data[2] & 0x07) as u32) << 1);
+                    let day = (((data[2] & 0xF8) >> 3) & 0x1F) as u32;
+                    let hour = (data[3] & 0x1F) as u32;
+                    let minute = (((data[3] >> 5) & 0x07) + ((data[4] & 0x07) << 3)) as u32;
+                    let second = (((data[4] >> 3) & 0x1f) + ((data[5] & 0x01) << 5)) as u32;
+                    let nano = (((data[5] >> 1) & 0x7f) as u32)
+                        + (((data[6] & 0x00ff) as u32) << 7)
+                        + (((data[7] & 0x00ff) as u32) << 15)
+                        + (((data[8] & 0x7F) as u32) << 23);
+                    chrono::NaiveDate::from_ymd_opt(year, month, day)
+                        .and_then(|d| d.and_hms_nano_opt(hour, minute, second, nano))
+                        .map(DmValue::Timestamp)
                 }
-                if data.len() >= 8 {
-                    let year = i32::from(i16::from_le_bytes([data[0], data[1]])) & 0x7FFF;
-                    let month = ((data[1] as u32 >> 7) & 0x1) + ((data[2] as u32 & 0x07) << 1);
-                    let day = ((data[2] as u32 & 0xF8) >> 3) & 0x1F;
-                    if let Some(d) = chrono::NaiveDate::from_ymd_opt(year, month, day) { return Some(DmValue::Date(d)); }
-                }
-                None
-                    .map(DmValue::Date)
-            } else if ty == DmValueType::TIME && data.len() >= 6 {
-                let hour = data[0] as u32;
-                let minute = data[1] as u32;
-                let second = data[2] as u32;
-                let nano = if data.len() >= 10 {
-                    u32::from_be_bytes([data[3], data[4], data[5], data[6]])
-                } else {
-                    0
-                };
-                chrono::NaiveTime::from_hms_nano_opt(hour, minute, second, nano)
-                    .map(DmValue::Time)
-            } else if ty == DmValueType::INTERVAL
-                || ty == DmValueType::INTERVAL_YM
-                || ty == DmValueType::INTERVAL_DT
-            {
-                Some(DmValue::Text(String::from_utf8_lossy(data).to_string()))
-            } else {
-                // Fallback for TIME_TZ, DATETIME_TZ, DATETIME2_TZ: text
-                Some(DmValue::Text(String::from_utf8_lossy(data).to_string()))
+                _ => None,
+            };
+            match packed {
+                Some(v) => Some(v),
+                None => Some(DmValue::Text(String::from_utf8_lossy(data).to_string())),
             }
         }
     }

@@ -21,6 +21,8 @@ pub struct ResultSet {
     pub cursor_id: i16,
     /// Total row count in the result set (from server).
     pub total_row_count: u64,
+    /// Auto-increment/identity value from the most recent INSERT.
+    pub last_insert_id: i64,
 }
 
 /// A single row with column metadata, produced by iterating a `ResultSet`.
@@ -589,6 +591,11 @@ impl QueryRow {
         let value = self.row.values.get(idx).and_then(|v| v.as_deref());
         T::decode(value)
     }
+
+    /// Protocol-level text access (type-aware), matching Row::get_str.
+    pub fn get_str(&self, idx: usize) -> crate::error::Result<String> {
+        self.row.get_str(idx).map_err(crate::error::Error::Protocol)
+    }
 }
 
 impl<'a> QueryRowRef<'a> {
@@ -612,6 +619,7 @@ impl ResultSet {
             rows: vec![],
             cursor_id: 0,
             total_row_count: 0,
+            last_insert_id: 0,
         }
     }
 
@@ -627,6 +635,7 @@ impl ResultSet {
             rows,
             cursor_id,
             total_row_count,
+            last_insert_id: 0,
         }
     }
 
@@ -703,13 +712,11 @@ impl Default for ResultSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dameng_types::encoding::ServerEncoding;
 
     #[test]
     fn test_row_empty() {
-        let row = Row {
-            row_id: 0,
-            values: vec![],
-        };
+        let row = Row::new(vec![], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         assert!(row.is_empty());
         assert_eq!(row.len(), 0);
     }
@@ -724,10 +731,7 @@ mod tests {
     #[test]
     fn test_query_row_get_i32() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(vec![100, 0, 0, 0])],
-            },
+            row: Row::new(vec![Some(vec![100, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<i32>(0).unwrap(), 100);
@@ -736,10 +740,7 @@ mod tests {
     #[test]
     fn test_query_row_get_str() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(b"Alice".to_vec())],
-            },
+            row: Row::new(vec![Some(b"Alice".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<&str>(0).unwrap(), "Alice");
@@ -748,10 +749,7 @@ mod tests {
     #[test]
     fn test_query_row_get_option() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![None, Some(vec![1, 0, 0, 0])],
-            },
+            row: Row::new(vec![None, Some(vec![1, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<Option<i32>>(0).unwrap(), None);
@@ -761,10 +759,7 @@ mod tests {
     #[test]
     fn test_query_row_get_opt_str() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![None, Some(b"Alice".to_vec())],
-            },
+            row: Row::new(vec![None, Some(b"Alice".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<Option<&str>>(0).unwrap(), None);
@@ -776,14 +771,8 @@ mod tests {
         let rs = ResultSet::with_data(
             vec![],
             vec![
-                Row {
-                    row_id: 0,
-                    values: vec![Some(vec![1, 0, 0, 0])],
-                },
-                Row {
-                    row_id: 1,
-                    values: vec![Some(vec![2, 0, 0, 0])],
-                },
+                Row::new(vec![Some(vec![1, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
+                Row::new(vec![Some(vec![2, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             ],
             0,
             2,
@@ -795,10 +784,7 @@ mod tests {
     #[test]
     fn test_query_row_get_u32() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(vec![100, 0, 0, 0])],
-            },
+            row: Row::new(vec![Some(vec![100, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<u32>(0).unwrap(), 100u32);
@@ -807,10 +793,7 @@ mod tests {
     #[test]
     fn test_query_row_get_u64() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(vec![0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])],
-            },
+            row: Row::new(vec![Some(vec![0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<u64>(0).unwrap(), 1000u64);
@@ -819,10 +802,7 @@ mod tests {
     #[test]
     fn test_query_row_get_bool() {
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(vec![1]), Some(vec![0])],
-            },
+            row: Row::new(vec![Some(vec![1]), Some(vec![0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         assert_eq!(qrow.get::<bool>(0).unwrap(), true);
@@ -833,10 +813,7 @@ mod tests {
     fn test_query_row_deref_get_str() {
         // Test that Deref<Target=Row> works for protocol-level methods
         let qrow = QueryRow {
-            row: Row {
-                row_id: 0,
-                values: vec![Some(b"Hello".to_vec())],
-            },
+            row: Row::new(vec![Some(b"Hello".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8),
             columns: vec![],
         };
         // get_str is on Row, accessible via Deref
@@ -849,10 +826,7 @@ mod tests {
         // protocol-level methods via Deref
         let rs = ResultSet::with_data(
             vec![],
-            vec![Row {
-                row_id: 0,
-                values: vec![Some(vec![1, 0, 0, 0]), Some(b"Alice".to_vec())],
-            }],
+            vec![Row::new(vec![Some(vec![1, 0, 0, 0]), Some(b"Alice".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8)],
             0,
             1,
         );

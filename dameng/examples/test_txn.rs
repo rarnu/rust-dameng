@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // client works immediately!
         let rs = client.query_with_params("SELECT NAME FROM SAMPLE WHERE ID = ?", &[&301i32])?;
         for row in rs.iter() {
-            println!("  commit found: NAME={}", row.get_str(0).unwrap_or("<NULL"));
+            println!("  commit found: NAME={}", row.get_str(0).unwrap_or_else(|_| "<NULL".to_string()));
         }
         // Clean up
         client.execute_with_params("DELETE FROM SAMPLE WHERE ID = ?", &[&301i32])?;
@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // tx1 data exists, tx2 data does not
         let rs1 = client.query_with_params("SELECT NAME FROM SAMPLE WHERE ID = ?", &[&601i32])?;
         let mut found = false;
-        for row in rs1.iter() { println!("  tx1: NAME={}", row.get_str(0).unwrap_or("")); found = true; }
+        for row in rs1.iter() { println!("  tx1: NAME={}", row.get_str(0).unwrap_or_default()); found = true; }
         assert!(found);
 
         let rs2 = client.query_with_params("SELECT COUNT(*) FROM SAMPLE WHERE ID = ?", &[&602i32])?;

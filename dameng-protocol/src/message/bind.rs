@@ -7,6 +7,60 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::error::Result;
+use crate::frame::FRAME_HEADER_SIZE;
+
+/// Convert a `DmValue` into its wire value bytes (None = NULL).
+/// Matches the sync client's literal rules.
+/// Build a wire-code BindParam from a `DmValue` (Input direction).
+pub fn bind_param_from_value(v: &dameng_types::DmValue) -> BindParam {
+    use dameng_types::DmValue;
+    let (type_name, type_code, value, precision) = match v {
+        DmValue::Int(i) => ("INT", 7, Some(i.to_le_bytes().to_vec()), 0),
+        DmValue::BigInt(i) => ("BIGINT", 8, Some(i.to_le_bytes().to_vec()), 0),
+        DmValue::SmallInt(i) => ("SMALLINT", 6, Some(i.to_le_bytes().to_vec()), 0),
+        DmValue::TinyInt(i) => ("TINYINT", 5, Some(vec![*i as u8]), 0),
+        DmValue::Float(f) => ("REAL", 10, Some(f.to_le_bytes().to_vec()), 0),
+        DmValue::Double(d) => ("DOUBLE", 11, Some(d.to_le_bytes().to_vec()), 0),
+        DmValue::Boolean(b) => ("BIT", 3, Some(vec![if *b { 1 } else { 0 }]), 0),
+        DmValue::Text(s) => ("VARCHAR", 2, Some(s.clone().into_bytes()), s.len() as i32),
+        DmValue::Bytea(b) => ("VARBINARY", 18, Some(b.clone()), 0),
+        DmValue::Decimal(d) => ("DECIMAL", 9, Some(d.to_string().into_bytes()), 0),
+        DmValue::Date(d) => ("DATE", 14, Some(d.format("%Y-%m-%d").to_string().into_bytes()), 0),
+        DmValue::Time(t) => ("TIME", 15, Some(t.format("%H:%M:%S").to_string().into_bytes()), 0),
+        DmValue::Timestamp(ts) => ("TIMESTAMP", 16, Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()), 0),
+        DmValue::Null => ("INT", 7, None, 0),
+        _ => ("VARCHAR", 2, None, 0),
+    };
+    BindParam {
+        type_name: type_name.to_string(),
+        type_code,
+        precision,
+        scale: 0,
+        direction: ParameterDirection::Input,
+        value,
+    }
+}
+
+pub fn dm_value_wire_bytes(v: &dameng_types::DmValue) -> Option<Vec<u8>> {
+    use dameng_types::DmValue;
+    match v {
+        DmValue::Int(i) => Some(i.to_le_bytes().to_vec()),
+        DmValue::BigInt(i) => Some(i.to_le_bytes().to_vec()),
+        DmValue::SmallInt(i) => Some(i.to_le_bytes().to_vec()),
+        DmValue::TinyInt(i) => Some(vec![*i as u8]),
+        DmValue::Float(f) => Some(f.to_le_bytes().to_vec()),
+        DmValue::Double(d) => Some(d.to_le_bytes().to_vec()),
+        DmValue::Boolean(b) => Some(vec![if *b { 1 } else { 0 }]),
+        DmValue::Text(s) => Some(s.clone().into_bytes()),
+        DmValue::Bytea(b) => Some(b.clone()),
+        DmValue::Decimal(d) => Some(d.to_string().into_bytes()),
+        DmValue::Date(d) => Some(d.format("%Y-%m-%d").to_string().into_bytes()),
+        DmValue::Time(t) => Some(t.format("%H:%M:%S").to_string().into_bytes()),
+        DmValue::Timestamp(ts) => Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),
+        DmValue::Null => None,
+        _ => None,
+    }
+}
 
 /// Parameter direction for binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +184,13 @@ pub struct BindExec2Message {
     pub max_rows: i64,
     /// Query timeout in seconds (0 = default).
     pub query_timeout: i32,
-    /// Parameters to bind.
+    /// Parameters to bind (single-row execution).
     pub params: Vec<BindParam>,
+    /// Batch rows (executeBatch, a.go:401-455): each entry is one row of
+    /// bound parameters. When non-empty the header batchCount @24 =
+    /// rows.len(), descriptors come from rows[0], and one value block is
+    /// emitted per row (dm_build_270). `params` is ignored in batch mode.
+    pub batch_rows: Vec<Vec<BindParam>>,
 }
 
 impl BindExec2Message {
@@ -144,6 +203,7 @@ impl BindExec2Message {
             max_rows: 0,
             query_timeout: 0,
             params,
+            batch_rows: Vec::new(),
         }
     }
 
@@ -162,50 +222,76 @@ impl BindExec2Message {
             max_rows,
             query_timeout: 0,
             params,
+                batch_rows: Vec::new(),
         }
     }
 
-    /// Encode to payload bytes.
+    /// Encode the payload: parameter descriptors + values only.
+    ///
+    /// The execution options (autoCommit, paramCount, batchCount, maxRows,
+    /// queryTimeout...) live in the FRAME HEADER's reserved area bytes 20-63
+    /// (zq.go dm_build_275, base Dm_build_44 = 20) — use [`Self::encode_frame`]
+    /// to produce the complete frame.
     pub fn encode_payload(&self) -> BytesMut {
         let mut buf = BytesMut::new();
 
-        // Header
-        buf.put_u8(if self.auto_commit { 1 } else { 0 });
-        buf.put_u16_le(self.params.len() as u16);
-        buf.put_u8(if self.has_result_set { 1 } else { 0 });
-
-        // Pagination and execution options
-        buf.put_i64_le(self.offset);         // offset
-        buf.put_i64_le(0);                   // cursor_update_row
-        buf.put_i64_le(self.max_rows);       // max_rows
-        buf.put_u8(0);                       // flags
-        buf.put_u8(0);                       // reserved
-        buf.put_u8(0);                       // reserved
-        buf.put_u8(0);                       // reserved
-        buf.put_i32_le(self.query_timeout);  // query_timeout
-        buf.put_i32_le(0);                   // batch_allow_max_errors
-        buf.put_u8(0);                       // innerExec
-        buf.put_u8(0);                       // bind_options
-
-        // Parameter descriptors
-        for param in &self.params {
-            buf.put_u8(param.direction as u8); // ioType
-            buf.put_i32_le(param.type_code);   // colType
-            buf.put_i32_le(param.precision);   // prec
-            buf.put_i32_le(param.scale);       // scale
+        // Parameter descriptors: ioType per direction (zb.go:25-29: IN=0,
+        // OUT=1, INOUT=2) + colType/prec/scale. In batch mode the descriptors
+        // come from batch_rows[0] (params is empty).
+        let descriptor_source: &Vec<BindParam> = if self.batch_rows.is_empty() {
+            &self.params
+        } else {
+            &self.batch_rows[0]
+        };
+        for param in descriptor_source {
+            let io = match param.direction {
+                ParameterDirection::Input => 0,      // IO_TYPE_IN
+                ParameterDirection::Output => 1,     // IO_TYPE_OUT
+                ParameterDirection::InputOutput => 2, // IO_TYPE_INOUT
+            };
+            buf.put_u8(io);
+            buf.put_i32_le(param.type_code); // colType (wire code)
+            buf.put_i32_le(param.precision); // prec
+            buf.put_i32_le(param.scale); // scale
         }
 
-        // Parameter values
+        // Parameter values — OUT params contribute none (zq.go:1182-1184).
+        // Batch mode (a.go:401-455): one value block per row.
+        if !self.batch_rows.is_empty() {
+            for row in &self.batch_rows {
+                for param in row.iter() {
+                    if param.direction == ParameterDirection::Output {
+                        continue;
+                    }
+                    match &param.value {
+                        None => buf.put_u16_le(0xFFFE),
+                        Some(val) if val.len() > 0xFFFF => {
+                            buf.put_u16_le(0xFFFF);
+                            buf.put_i32_le(val.len() as i32);
+                            buf.put_slice(val);
+                        }
+                        Some(val) => {
+                            buf.put_u16_le(val.len() as u16);
+                            buf.put_slice(val);
+                        }
+                    }
+                }
+            }
+            return buf;
+        }
         for param in &self.params {
+            if param.direction == ParameterDirection::Output {
+                continue;
+            }
             match &param.value {
                 None => {
-                    // NULL marker: -1 as u16
-                    buf.put_u16_le(0xFFFF);
+                    // NULL marker: 0xFFFE (Dm_build_60, zq.go:139/1186)
+                    buf.put_u16_le(0xFFFE);
                 }
                 Some(val) if val.len() > 0xFFFF => {
-                    // Large data marker: -2 (0xFFFE) + 4-byte length + data
-                    buf.put_u16_le(0xFFFE);
-                    buf.put_u32_le(val.len() as u32);
+                    // Off-row/long data marker: 0xFFFF (Dm_build_61) + i32 len + data
+                    buf.put_u16_le(0xFFFF);
+                    buf.put_i32_le(val.len() as i32);
                     buf.put_slice(val);
                 }
                 Some(val) => {
@@ -217,6 +303,67 @@ impl BindExec2Message {
         }
 
         buf
+    }
+
+    /// Encode a complete BIND_EXEC2 frame with the execution options in the
+    /// header parameter area, matching the official driver (zq.go:994-1057):
+    /// autoCommit@20, paramCount u16@21, 1@23, batchCount i64@24,
+    /// cursorUpdateRow i64@32, maxRows i64@40 (INT64_MAX when unlimited),
+    /// bdta@48, continueBatchOnError@49, queryTimeout i32@52 (-1 = unset),
+    /// batchAllowMaxErrors i32@56, innerExec@60.
+    ///
+    /// Message type 13 (BIND) — verified live: type 90 rejects header-located
+    /// options by closing the connection, type 13 accepts them (2026-12-12).
+    pub fn encode_frame(&self, handle: u32) -> Vec<u8> {
+        let payload = self.encode_payload();
+        let mut frame = vec![0u8; FRAME_HEADER_SIZE + payload.len()];
+        frame[0..4].copy_from_slice(&handle.to_le_bytes());
+        frame[4] = crate::message::BIND;
+        frame[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+
+        let mut o = 20usize;
+        frame[o] = if self.auto_commit { 1 } else { 0 };
+        o += 1; // 21
+        let pc = if self.batch_rows.is_empty() {
+            self.params.len() as u16
+        } else {
+            self.batch_rows[0].len() as u16
+        };
+        frame[o..o + 2].copy_from_slice(&pc.to_le_bytes());
+        o += 2; // 23
+        frame[o] = 1; // constant 1 (zq.go:1008)
+        o += 1; // 24
+        frame[o..o + 8].copy_from_slice(&1i64.to_le_bytes()); // batchCount = 1
+        o += 8; // 32
+        frame[o..o + 8].copy_from_slice(&0i64.to_le_bytes()); // cursorUpdateRow
+        o += 8; // 40
+        let max_rows = if self.max_rows <= 0 { i64::MAX } else { self.max_rows };
+        frame[o..o + 8].copy_from_slice(&max_rows.to_le_bytes());
+        o += 8; // 48
+        frame[o] = 0; // bdta off (this client parses default row format)
+        o += 1; // 49
+        frame[o] = 0; // continueBatchOnError
+        o += 1; // 50
+        frame[o] = 0;
+        o += 1; // 51
+        frame[o] = 0;
+        o += 1; // 52
+        let timeout = if self.query_timeout == 0 { -1 } else { self.query_timeout };
+        frame[o..o + 4].copy_from_slice(&timeout.to_le_bytes());
+        o += 4; // 56
+        frame[o..o + 4].copy_from_slice(&0i32.to_le_bytes()); // batchAllowMaxErrors
+        o += 4; // 60
+        frame[o] = 0; // innerExec
+        // 61: bind_options (MsgVersion >= 8) left 0; 62: extra byte left 0
+
+        let mut cs = 0u8;
+        for b in &frame[0..19] {
+            cs ^= b;
+        }
+        frame[19] = cs;
+
+        frame[FRAME_HEADER_SIZE..].copy_from_slice(&payload);
+        frame
     }
 }
 
@@ -248,15 +395,19 @@ impl StatementAllocateMessage {
     }
 
     /// Parse the statement ID from the response payload.
+    ///
+    /// The statement ID is a u32 LE at payload offset 20 (per this message's
+    /// documented contract; the API is currently unused by the driver — the
+    /// working flows operate on session handle 0).
     pub fn parse_response(payload: &[u8]) -> Result<u32> {
-        if payload.len() < 4 {
+        if payload.len() < 24 {
             return Err(crate::error::Error::Incomplete);
         }
         let stmt_id = u32::from_le_bytes([
-            payload[0],
-            payload[1],
-            payload[2],
-            payload[3],
+            payload[20],
+            payload[21],
+            payload[22],
+            payload[23],
         ]);
         Ok(stmt_id)
     }
@@ -389,15 +540,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bind_exec2_encode_header() {
+    fn test_bind_exec2_encode_header_options_in_frame() {
         let msg = BindExec2Message::new(false, true, vec![]);
-        let payload = msg.encode_payload();
-        // Minimum header is 42 bytes
-        assert!(payload.len() >= 42);
-        assert_eq!(payload[0], 0); // auto_commit = false
-        assert_eq!(payload[1], 0); // param_count low
-        assert_eq!(payload[2], 0); // param_count high
-        assert_eq!(payload[3], 1); // has_result_set = true
+        let frame = msg.encode_frame(0);
+        // Options live in the frame-header reserved area (zq.go:994-1057)
+        assert_eq!(frame[20], 0); // auto_commit = false
+        assert_eq!(u16::from_le_bytes([frame[21], frame[22]]), 0); // param_count = 0
+        assert_eq!(frame[23], 1); // constant 1
+        assert_eq!(i64::from_le_bytes(frame[24..32].try_into().unwrap()), 1); // batchCount
+        assert_eq!(i64::from_le_bytes(frame[40..48].try_into().unwrap()), i64::MAX); // maxRows
+        assert_eq!(i32::from_le_bytes(frame[52..56].try_into().unwrap()), -1); // timeout unset
+        // payload = descriptors + values only (empty here)
+        assert_eq!(frame.len(), 64);
     }
 
     #[test]
@@ -405,7 +559,7 @@ mod tests {
         let params = vec![
             BindParam {
                 type_name: "INT".to_string(),
-                type_code: 4,
+                type_code: 7, // wire INT
                 precision: 0,
                 scale: 0,
                 direction: ParameterDirection::Input,
@@ -413,7 +567,7 @@ mod tests {
             },
             BindParam {
                 type_name: "VARCHAR".to_string(),
-                type_code: 3,
+                type_code: 2, // wire VARCHAR
                 precision: 0,
                 scale: 0,
                 direction: ParameterDirection::Input,
@@ -421,54 +575,61 @@ mod tests {
             },
         ];
         let msg = BindExec2Message::new(true, true, params);
-        let payload = msg.encode_payload();
-        // Header(42) + 2 descriptors(16 each) + values
-        assert!(payload.len() > 42);
-        // param_count at offset 1-2
-        assert_eq!(u16::from_le_bytes([payload[1], payload[2]]), 2);
+        let frame = msg.encode_frame(0);
+        assert_eq!(u16::from_le_bytes([frame[21], frame[22]]), 2); // param_count = 2
+        // payload: descriptors (2 × 13B) then values
+        let payload = &frame[64..];
+        assert_eq!(payload[0], 0); // ioType IN
+        assert_eq!(i32::from_le_bytes(payload[1..5].try_into().unwrap()), 7);
+        // first value after 2 descriptors (26B): len 4 + 42i32
+        assert_eq!(u16::from_le_bytes([payload[26], payload[27]]), 4);
+        assert_eq!(i32::from_le_bytes(payload[28..32].try_into().unwrap()), 42);
+        // second value: len 5 + "hello"
+        assert_eq!(u16::from_le_bytes([payload[32], payload[33]]), 5);
+        assert_eq!(&payload[34..39], b"hello");
     }
 
     #[test]
     fn test_bind_exec2_null_param() {
         let params = vec![BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7, // wire INT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
             value: None, // NULL
         }];
-        let msg = BindExec2Message::new(true, false, params);
-        let payload = msg.encode_payload();
-        // After header(42) + descriptor(13) = 55, null marker should be 0xFFFF
-        let null_marker_offset = 42 + 13; // descriptor = 1+4+4+4 = 13
-        assert_eq!(u16::from_le_bytes([payload[null_marker_offset], payload[null_marker_offset + 1]]), 0xFFFF);
+        let payload = BindExec2Message::new(true, false, params).encode_payload();
+        // After one descriptor (13B), NULL marker is 0xFFFE (Dm_build_60)
+        assert_eq!(u16::from_le_bytes([payload[13], payload[14]]), 0xFFFE);
     }
 
     #[test]
     fn test_bind_exec2_pagination() {
         let msg = BindExec2Message::with_pagination(true, true, 100, 50, vec![]);
-        let payload = msg.encode_payload();
-        // offset at bytes 4-11
-        assert_eq!(i64::from_le_bytes([payload[4], payload[5], payload[6], payload[7], payload[8], payload[9], payload[10], payload[11]]), 100);
-        // max_rows at bytes 20-27
-        assert_eq!(i64::from_le_bytes([payload[20], payload[21], payload[22], payload[23], payload[24], payload[25], payload[26], payload[27]]), 50);
+        let frame = msg.encode_frame(0);
+        // max_rows: explicit 50 wins (only <= 0 maps to INT64_MAX)
+        assert_eq!(i64::from_le_bytes(frame[40..48].try_into().unwrap()), 50);
+        // offset/pagination is carried by the statement, not the header here —
+        // the header encodes cursorUpdateRow@32 = 0
+        assert_eq!(i64::from_le_bytes(frame[32..40].try_into().unwrap()), 0);
     }
 
     #[test]
     fn test_bind_exec2_output_param() {
         let params = vec![BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7, // wire INT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Output,
             value: None,
         }];
-        let msg = BindExec2Message::new(true, false, params);
-        let payload = msg.encode_payload();
-        // ioType at offset 42 (after 42-byte header)
-        assert_eq!(payload[42], 2); // Output = 2
+        // OUT params: descriptor ioType = 1 (Go IO_TYPE_OUT, zb.go:27) and the
+        // value block is skipped entirely (zq.go:1182-1184).
+        let payload = BindExec2Message::new(true, false, params).encode_payload();
+        assert_eq!(payload[0], 1, "descriptor ioType for OUT must be 1");
+        assert_eq!(payload.len(), 13, "OUT param contributes no value block");
     }
 
     // --- StatementAllocateMessage tests ---

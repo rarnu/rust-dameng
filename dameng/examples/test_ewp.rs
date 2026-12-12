@@ -32,9 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rs.total_row_count >= 1, "INSERTed row should exist");
     for row in rs.iter() {
         let rid: i32 = row.get(0).unwrap_or_default();
-        let rname = row.get_str(1).unwrap_or("<NULL>");
+        let rname = row.get_str(1).unwrap_or_else(|_| "<NULL>".to_string());
         let rage: i32 = row.get(2).unwrap_or_default();
-        let raddr = row.get_str(3).unwrap_or("<NULL>");
+        let raddr = row.get_str(3).unwrap_or_else(|_| "<NULL>".to_string());
         println!("  Found: ID={}, NAME={}, AGE={}, ADDR={}", rid, rname, rage, raddr);
         assert_eq!(rid, 99);
         assert_eq!(rname, "TestUser");
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[&id],
     )?;
     for row in rs.iter() {
-        let uname = row.get_str(0).unwrap_or("<NULL>");
+        let uname = row.get_str(0).unwrap_or_else(|_| "<NULL>".to_string());
         let uage: i32 = row.get(1).unwrap_or_default();
         println!("  Updated: NAME={}, AGE={}", uname, uage);
         assert_eq!(uname, "UpdatedUser");

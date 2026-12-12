@@ -16,8 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("total_row_count={}", rs.total_row_count);
     for row in rs.iter() {
         let id_val: i32 = row.get(0).unwrap_or_default();
-        let name_val = row.get_str(1).unwrap_or("<NULL>");
-        let addr = row.get_str(2).unwrap_or("<NULL>");
+        let name_val = row.get_str(1).unwrap_or_else(|_| "<NULL>".to_string());
+        let addr = row.get_str(2).unwrap_or_else(|_| "<NULL>".to_string());
         println!("  ID={}, NAME={}, ADDR={}", id_val, name_val, addr);
     }
 

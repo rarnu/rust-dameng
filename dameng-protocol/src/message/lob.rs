@@ -317,31 +317,24 @@ impl LobGetLenMessage {
         Self { locator }
     }
 
-    /// Encode this message.
-    ///
-    /// Format:
-    /// - lobFlag (1 byte)
-    /// - blobId (i64 LE)
-    /// - groupId (i16 LE)
-    /// - fileId (i16 LE)
-    /// - pageNo (i32 LE)
-    /// - tabId (i32 LE)
-    /// - colId (i16 LE)
-    /// - rowId (i64 LE)
-    /// - [if NewLobFlag] exGroupId (i16 LE), exFileId (i16 LE), exPageNo (i32 LE)
+    /// Encode this message (zq.go dm_build_408, old format = 17 bytes):
+    /// lobFlag(1) + blobId(8) + groupId(2) + fileId(2) + pageNo(4).
+    /// tabId/colId/rowId are written ONLY when NewLobFlag (zq.go:1905-1911) —
+    /// the old unconditional write sent a 31-byte frame that the server reads
+    /// as a malformed LOBTRUNCATE (msg 31), breaking every off-row read.
     pub fn encode_payload(&self, new_lob_flag: bool) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(48);
+        let mut buf = BytesMut::with_capacity(17);
 
         buf.put_u8(self.locator.lob_flag());
         buf.put_i64_le(self.locator.blob_id());
         buf.put_i16_le(self.locator.group_id());
         buf.put_i16_le(self.locator.file_id());
         buf.put_i32_le(self.locator.page_no());
-        buf.put_i32_le(self.locator.tab_id);
-        buf.put_i16_le(self.locator.col_id);
-        buf.put_i64_le(self.locator.row_id());
 
         if new_lob_flag {
+            buf.put_i32_le(self.locator.tab_id);
+            buf.put_i16_le(self.locator.col_id);
+            buf.put_i64_le(self.locator.row_id());
             buf.put_i16_le(self.locator.ex_group_id());
             buf.put_i16_le(self.locator.ex_file_id());
             buf.put_i32_le(self.locator.ex_page_no());
@@ -356,35 +349,22 @@ impl LobGetLenMessage {
 pub struct LobGetLenResponse {
     /// Length in bytes (BLOB) or characters (CLOB).
     pub length: i64,
-    /// New blob ID from server (if server updated it).
-    /// Used to refresh the locator for subsequent reads.
-    pub new_blob_id: Option<i64>,
 }
 
 impl LobGetLenResponse {
-    /// Parse LOBGETLEN response from raw payload.
-    ///
-    /// Response format (matching Go driver dm_build_714.dm_build_425):
-    /// - length (i32 LE) — LOB length
-    /// - newBlobId (i64 LE) — updated blob ID from server (DDWORD)
+    /// Parse LOBGETLEN response (zq.go:1930-1935): 8 remaining bytes → i64
+    /// length, else i32 → i64. No trailing fields (the i32+i64 layout the old
+    /// code parsed is LOBTRUNCATE's response, not LOBGETLEN's).
     pub fn from_bytes(data: &[u8]) -> crate::error::Result<Self> {
         if data.len() < 4 {
             return Err(crate::error::Error::Incomplete);
         }
-        let length = i64::from(i32::from_le_bytes([data[0], data[1], data[2], data[3]]));
-
-        // Parse newBlobId (DDWORD = i64 LE) if available
-        let new_blob_id = if data.len() >= 12 {
-            let blob_id = i64::from_le_bytes([
-                data[4], data[5], data[6], data[7],
-                data[8], data[9], data[10], data[11],
-            ]);
-            Some(blob_id)
+        let length = if data.len() == 8 {
+            i64::from_le_bytes(data[..8].try_into().unwrap())
         } else {
-            None
+            i64::from(i32::from_le_bytes([data[0], data[1], data[2], data[3]]))
         };
-
-        Ok(Self { length, new_blob_id })
+        Ok(Self { length })
     }
 }
 

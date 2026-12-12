@@ -7,6 +7,67 @@
 
 use bytes::{BufMut, BytesMut};
 
+use crate::frame::FRAME_HEADER_SIZE;
+
+/// Client->Server EXEC message (type 5).
+///
+/// Simple format: SQL string followed by a null terminator.
+/// Used for direct execution without parameters.
+
+/// Build an OPE(91) frame with the official exec options in the header
+/// parameter area (zq.go dm_build_275): autoCommit@20, paramCount u16@21,
+/// 1@23, batchCount i64@24, cursorUpdateRow i64@32, maxRows i64@40
+/// (INT64_MAX), bdta@48 (off — default row format), queryTimeout i32@52
+/// (-1 = unset), innerExec@60. Payload = SQL + null terminator.
+pub fn encode_ope_frame(
+    handle: u32,
+    auto_commit: bool,
+    has_result_set: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut frame = vec![0u8; FRAME_HEADER_SIZE + payload.len()];
+    frame[0..4].copy_from_slice(&handle.to_le_bytes());
+    frame[4] = crate::message::OPTIMIZED_PREPARE_EXEC;
+    frame[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+
+    let mut o = 20usize;
+    frame[o] = if auto_commit { 1 } else { 0 };
+    o += 1; // 21
+    frame[o..o + 2].copy_from_slice(&0u16.to_le_bytes()); // paramCount = 0
+    o += 2; // 23
+    frame[o] = 1; // constant 1
+    o += 1; // 24
+    frame[o..o + 8].copy_from_slice(&1i64.to_le_bytes()); // batchCount = 1
+    o += 8; // 32
+    frame[o..o + 8].copy_from_slice(&0i64.to_le_bytes()); // cursorUpdateRow
+    o += 8; // 40
+    frame[o..o + 8].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
+    o += 8; // 48
+    frame[o] = 0; // bdta off
+    o += 1; // 49
+    frame[o] = 0; // continueBatchOnError
+    o += 1; // 50
+    frame[o] = 0;
+    o += 1; // 51
+    frame[o] = 0;
+    o += 1; // 52
+    frame[o..o + 4].copy_from_slice(&(-1i32).to_le_bytes()); // queryTimeout
+    o += 4; // 56
+    frame[o..o + 4].copy_from_slice(&0i32.to_le_bytes()); // batchAllowMaxErrors
+    o += 4; // 60
+    frame[o] = 0; // innerExec
+    let _ = has_result_set; // @21 is paramCount here; SELECT-ness is @38 rsEncoding on EXEC(5)
+
+    let mut cs = 0u8;
+    for b in &frame[0..19] {
+        cs ^= b;
+    }
+    frame[19] = cs;
+
+    frame[FRAME_HEADER_SIZE..].copy_from_slice(payload);
+    frame
+}
+
 /// Client->Server EXEC message (type 5).
 ///
 /// Simple format: SQL string followed by a null terminator.

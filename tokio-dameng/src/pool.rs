@@ -118,8 +118,14 @@ impl PooledConnection {
 
 impl Drop for PooledConnection {
     fn drop(&mut self) {
-        // Return connection to idle pool (using std::sync::Mutex for sync Drop)
-        if let Some(conn) = self.conn.take() {
+        // Return connection to idle pool (using std::sync::Mutex for sync Drop).
+        // Flag connections returned with an open transaction — Pool::get()
+        // rolls them back and restores auto-commit before reuse (mirrors
+        // database/sql pinning a conn while a Tx is open).
+        if let Some(mut conn) = self.conn.take() {
+            if conn.in_trx {
+                conn.needs_reset = true;
+            }
             if let Some(return_to_pool) = self.return_to_pool.take() {
                 let mut idle = return_to_pool.lock().unwrap_or_else(|e| e.into_inner());
                 idle.push(conn);
@@ -215,6 +221,14 @@ impl Pool {
         };
 
         if let Some(mut conn) = idle_conn.take() {
+            // Reset a connection returned with an open transaction: roll back
+            // the leaked trx and restore the pool's auto-commit default, so a
+            // borrower never inherits (or commits) previous work.
+            if conn.needs_reset {
+                let _ = conn.rollback().await;
+                conn.auto_commit = true;
+                conn.needs_reset = false;
+            }
             // Check if connection is still healthy (guard already dropped)
             if conn.query("SELECT 1 FROM DUAL").await.is_ok() {
                 return Ok(PooledConnection {

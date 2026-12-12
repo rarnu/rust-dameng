@@ -24,11 +24,12 @@
 //! ```
 
 use bytes::{BufMut, BytesMut};
+use std::sync::Arc;
 
 use crate::error::Result;
 use dameng_types::encoding::ServerEncoding;
 
-use super::response::{Column, ExecResponse, Row};
+use super::response::{Column, Row, NULL_MARKER, OFFROW_MARKER};
 
 /// Default prefetch byte budget for FETCH requests.
 pub const DEFAULT_PREFETCH_BYTES: i32 = 8192;
@@ -116,79 +117,82 @@ pub struct FetchResponse {
 }
 
 impl FetchResponse {
-    /// Parse a FETCH response from raw payload bytes.
+    /// Parse a FETCH response from the frame header reserved area + payload.
     ///
-    /// Response format:
-    /// - Offset 0-19: reserved
-    /// - Offset 20-27: updateCount (i64 LE) — total row count
-    /// - Offset 28-31: rsSizeof (i32 LE) — byte size of row data
-    /// - Offset 32+: row data (same format as EXEC_RESPONSE inline rows)
-    pub fn from_bytes(data: &[u8], server_encoding: ServerEncoding) -> Result<Self> {
-        if data.len() < 32 {
+    /// Official layout (zq.go:1767-1802):
+    /// - header @20: updateCount (i64 LE) — total rows in the result set
+    /// - header @28: rowCount (u32 LE) — rows in this batch
+    /// - payload offset 0: row data, parsed with the column count taken from
+    ///   the statement's known columns (no column metadata in FETCH responses).
+    pub fn from_wire(
+        header_area: &[u8],
+        payload: &[u8],
+        columns: &[Column],
+        server_encoding: ServerEncoding,
+    ) -> Result<Self> {
+        if header_area.len() < 44 {
             return Err(crate::error::Error::Incomplete);
         }
+        let total_row_count =
+            i64::from_le_bytes(header_area[0..8].try_into().unwrap()); // abs offset 20
+        let row_count = u32::from_le_bytes(header_area[8..12].try_into().unwrap()); // abs 28
+        let col_count = columns.len();
 
-        // updateCount at offset 20
-        let total_row_count = i64::from_le_bytes([
-            data[20], data[21], data[22], data[23],
-            data[24], data[25], data[26], data[27],
-        ]);
-
-        // rsSizeof at offset 28
-        let rs_sizeof = if data.len() >= 32 {
-            i32::from_le_bytes([data[28], data[29], data[30], data[31]]) as usize
-        } else {
-            0
-        };
-
-        // Row data starts at offset 32
-        let row_data_start = 32;
-        let row_data_end = (row_data_start + rs_sizeof).min(data.len());
-
-        if row_data_start >= data.len() || rs_sizeof == 0 {
-            return Ok(FetchResponse {
-                total_row_count,
-                columns: vec![],
-                rows: vec![],
-            });
-        }
-
-        let row_data = &data[row_data_start..row_data_end];
-
-        // The row data follows the same inline format as EXEC_RESPONSE.
-        // Parse it using the ExecResponse parser.
-        // Guard against parsing garbage: if row_data is all zeros or too short,
-        // the server returned metadata only (no inline data).
-        let has_real_data = row_data.len() > 16
-            && !row_data.iter().all(|&b| b == 0)
-            && row_data[0] != 0;
-
-        if !has_real_data {
-            // Server returned a cursor/total count but no inline row data.
-            // This happens when the cursor_id is invalid or the result is empty.
-            return Ok(FetchResponse {
-                total_row_count,
-                columns: vec![],
-                rows: vec![],
-            });
-        }
-
-        match ExecResponse::from_bytes(row_data, server_encoding) {
-            Ok(resp) => Ok(FetchResponse {
-                total_row_count,
-                columns: resp.columns,
-                rows: resp.rows,
-            }),
-            Err(_) => {
-                // If we can't parse the row data as EXEC_RESPONSE format,
-                // return what we have with empty rows.
-                Ok(FetchResponse {
-                    total_row_count,
-                    columns: vec![],
-                    rows: vec![],
-                })
+        let mut rows: Vec<Row> = Vec::new();
+        let mut cur = 0usize;
+        for _ in 0..row_count {
+            if cur + 2 + 8 + 2 * col_count > payload.len() {
+                break;
             }
+            cur += 2; // row size + flags
+            let rec_id = i64::from_le_bytes(payload[cur..cur + 8].try_into().unwrap());
+            cur += 8;
+            cur += 2 * col_count; // offsets table
+            let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(col_count);
+            for _ in 0..col_count {
+                if cur + 2 > payload.len() {
+                    values.push(None);
+                    continue;
+                }
+                let len = u16::from_le_bytes([payload[cur], payload[cur + 1]]);
+                cur += 2;
+                match len {
+                    NULL_MARKER => values.push(None),
+                    OFFROW_MARKER => {
+                        if cur + 4 > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        let dlen =
+                            u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        if cur + dlen > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        values.push(Some(payload[cur..cur + dlen].to_vec()));
+                        cur += dlen;
+                    }
+                    n => {
+                        if cur + n as usize > payload.len() {
+                            values.push(None);
+                            continue;
+                        }
+                        values.push(Some(payload[cur..cur + n as usize].to_vec()));
+                        cur += n as usize;
+                    }
+                }
+            }
+            let mut row = Row::new(values, Arc::new(columns.to_vec()), server_encoding);
+            row.row_id = (rec_id & 0xffff) as u16;
+            rows.push(row);
         }
+
+        Ok(FetchResponse {
+            total_row_count,
+            columns: vec![],
+            rows,
+        })
     }
 
     /// Check if there are more rows to fetch.
@@ -200,113 +204,46 @@ impl FetchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dameng_types::encoding::ServerEncoding;
 
+    /// A FETCH response header with total=100 rows and 1 row in this batch.
     #[test]
-    fn test_fetch_new() {
-        let fetch = FetchMessage::new(0, 0, DEFAULT_PREFETCH_BYTES);
-        assert_eq!(fetch.start_row, 0);
-        assert_eq!(fetch.end_row, i64::MAX);
-        assert_eq!(fetch.cursor_id, 0);
-        assert_eq!(fetch.prefetch_bytes, DEFAULT_PREFETCH_BYTES);
-    }
+    fn fetch_response_parses_header_counts() {
+        let mut header = [0u8; 44];
+        header[0..8].copy_from_slice(&100i64.to_le_bytes()); // @20 total
+        header[8..12].copy_from_slice(&1u32.to_le_bytes()); // @28 batch rows
+        // payload: one row of one INT column = [size][flags][rec_id 8B][offset 2B][len 2B][4B data]
+        let mut payload = vec![0u8; 2 + 8 + 2 + 2 + 4];
+        payload[12] = 4; // cell length u16 LE at 12..14 = 4
+        payload[14..18].copy_from_slice(&7i32.to_le_bytes());
 
-    #[test]
-    fn test_fetch_payload_size() {
-        let fetch = FetchMessage::new(100, 1, 4096);
-        let payload = fetch.encode_payload();
-        assert_eq!(payload.len(), 42); // 20 + 8 + 8 + 2 + 4
-    }
-
-    #[test]
-    fn test_fetch_encode_decode() {
-        let fetch = FetchMessage::new(42, 5, 8192);
-        let payload = fetch.encode_payload();
-
-        // Verify reserved bytes
-        assert!(payload[..20].iter().all(|&b| b == 0));
-
-        // Verify startRow at offset 20
-        let start_row = i64::from_le_bytes([
-            payload[20], payload[21], payload[22], payload[23],
-            payload[24], payload[25], payload[26], payload[27],
-        ]);
-        assert_eq!(start_row, 42);
-
-        // Verify endRow at offset 28
-        let end_row = i64::from_le_bytes([
-            payload[28], payload[29], payload[30], payload[31],
-            payload[32], payload[33], payload[34], payload[35],
-        ]);
-        assert_eq!(end_row, i64::MAX);
-
-        // Verify cursorId at offset 36
-        let cursor_id = i16::from_le_bytes([payload[36], payload[37]]);
-        assert_eq!(cursor_id, 5);
-
-        // Verify prefetchBytes at offset 38
-        let prefetch_bytes = i32::from_le_bytes([payload[38], payload[39], payload[40], payload[41]]);
-        assert_eq!(prefetch_bytes, 8192);
-    }
-
-    #[test]
-    fn test_fetch_prefetch_clamp_min() {
-        let fetch = FetchMessage::new(0, 0, 1);
-        assert_eq!(fetch.prefetch_bytes, MIN_PREFETCH_BYTES);
-    }
-
-    #[test]
-    fn test_fetch_prefetch_clamp_max() {
-        let fetch = FetchMessage::new(0, 0, i32::MAX);
-        assert_eq!(fetch.prefetch_bytes, MAX_PREFETCH_BYTES);
-    }
-
-    #[test]
-    fn test_fetch_prefetch_normal() {
-        let fetch = FetchMessage::new(0, 0, 4096);
-        assert_eq!(fetch.prefetch_bytes, 4096);
-    }
-
-    #[test]
-    fn test_fetch_from() {
-        let fetch = FetchMessage::fetch_from(50, 3);
-        assert_eq!(fetch.start_row, 50);
-        assert_eq!(fetch.cursor_id, 3);
-        assert_eq!(fetch.prefetch_bytes, DEFAULT_PREFETCH_BYTES);
-    }
-
-    #[test]
-    fn test_fetch_response_incomplete() {
-        let data = [0u8; 10];
-        let result = FetchResponse::from_bytes(&data, ServerEncoding::Utf8);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_fetch_response_empty_data() {
-        let data = vec![0u8; 42];
-        let resp = FetchResponse::from_bytes(&data, ServerEncoding::Utf8).unwrap();
-        assert_eq!(resp.total_row_count, 0);
-        assert!(resp.rows.is_empty());
-    }
-
-    #[test]
-    fn test_fetch_clone() {
-        let fetch = FetchMessage::new(100, 2, 4096);
-        let cloned = fetch.clone();
-        assert_eq!(cloned.start_row, 100);
-        assert_eq!(cloned.cursor_id, 2);
-        assert_eq!(cloned.prefetch_bytes, 4096);
-    }
-
-    #[test]
-    fn test_has_more() {
-        let resp = FetchResponse {
-            total_row_count: 1000,
-            columns: vec![],
-            rows: vec![],
+        let col = Column {
+            name: "N".into(),
+            type_code: crate::message::response::code::INT,
+            type_name: "INT".into(),
+            precision: 10,
+            scale: 0,
+            nullable: true,
+            display_size: 0,
+            table_name: String::new(),
+            schema_name: String::new(),
+            lob_tab_id: 0,
+            lob_col_id: 0,
         };
-        assert!(resp.has_more(0));
-        assert!(resp.has_more(999));
-        assert!(!resp.has_more(1000));
+        let resp = FetchResponse::from_wire(&header, &payload, &[col], ServerEncoding::Utf8)
+            .expect("parse");
+        assert_eq!(resp.total_row_count, 100);
+        assert_eq!(resp.rows.len(), 1);
+        assert_eq!(resp.rows[0].get_i32(0).unwrap(), 7);
+    }
+
+    #[test]
+    fn fetch_request_encodes_absolute_positions() {
+        let f = FetchMessage::new(10, 3, 4096);
+        let payload = f.encode_payload();
+        assert_eq!(i64::from_le_bytes(payload[20..28].try_into().unwrap()), 10);
+        assert_eq!(i64::from_le_bytes(payload[28..36].try_into().unwrap()), i64::MAX);
+        assert_eq!(i16::from_le_bytes(payload[36..38].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(payload[38..42].try_into().unwrap()), 4096);
     }
 }

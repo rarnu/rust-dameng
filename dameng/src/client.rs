@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 use native_tls::{TlsConnector, TlsStream as NativeTlsStream};
 
 use bytes::{BufMut, BytesMut};
@@ -9,26 +10,24 @@ use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
 use dameng_protocol::message::*;
 use dameng_protocol::message::isolation::{IsolationLevel, SetIsolationMessage};
 use dameng_protocol::message::bind::BindParam;
-use dameng_types::encoding::{ServerEncoding, decode_from_server};
+use dameng_types::encoding::{decode_from_server, ServerEncoding};
 
 /// Decode a server error message, trying UTF-8 first, then server encoding.
 fn decode_error_msg(server_encoding: ServerEncoding, bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    decode_from_server(server_encoding, bytes)
+    dameng_protocol::message::response::decode_error_msg(server_encoding, bytes)
 }
 
 use crate::error::{Error, Result};
 use crate::row::ResultSet;
 
 /// Convert a `ToDmValue` reference into a `BindParam` suitable for the DM protocol.
+/// type_code values are the WIRE codes (dm8/zzn.go:64-146).
 fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
     let dm_value = value.to_dm_value();
     match dm_value {
         dameng_types::DmValue::Int(i) => BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7, // INT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -36,7 +35,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::BigInt(i) => BindParam {
             type_name: "BIGINT".to_string(),
-            type_code: 5,
+            type_code: 8, // BIGINT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -44,7 +43,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::SmallInt(i) => BindParam {
             type_name: "SMALLINT".to_string(),
-            type_code: 6,
+            type_code: 6, // SMALLINT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -52,15 +51,15 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::TinyInt(i) => BindParam {
             type_name: "TINYINT".to_string(),
-            type_code: 2,
+            type_code: 5, // TINYINT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
-            value: Some(i.to_le_bytes().to_vec()),
+            value: Some(vec![i as u8]),
         },
         dameng_types::DmValue::Float(f) => BindParam {
-            type_name: "FLOAT".to_string(),
-            type_code: 7,
+            type_name: "REAL".to_string(),
+            type_code: 10, // REAL
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -68,7 +67,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Double(d) => BindParam {
             type_name: "DOUBLE".to_string(),
-            type_code: 8,
+            type_code: 11, // DOUBLE
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -76,7 +75,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Text(s) => BindParam {
             type_name: "VARCHAR".to_string(),
-            type_code: 3,
+            type_code: 2, // VARCHAR
             precision: s.len() as i32,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -84,7 +83,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Bytea(b) => BindParam {
             type_name: "VARBINARY".to_string(),
-            type_code: 18,
+            type_code: 18, // VARBINARY
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -92,7 +91,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Boolean(b) => BindParam {
             type_name: "BIT".to_string(),
-            type_code: 1,
+            type_code: 3, // BIT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -100,7 +99,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Null => BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7, // INT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -108,7 +107,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Decimal(d) => BindParam {
             type_name: "DECIMAL".to_string(),
-            type_code: 9,
+            type_code: 9, // DECIMAL
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -116,7 +115,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::LobLocator(loc) => BindParam {
             type_name: if loc.is_clob { "CLOB".to_string() } else { "BLOB".to_string() },
-            type_code: if loc.is_clob { 14 } else { 13 },
+            type_code: if loc.is_clob { 19 } else { 12 }, // CLOB / BLOB
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -124,7 +123,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Date(d) => BindParam {
             type_name: "DATE".to_string(),
-            type_code: 10,
+            type_code: 14, // DATE
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -132,7 +131,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Time(t) => BindParam {
             type_name: "TIME".to_string(),
-            type_code: 11,
+            type_code: 15, // TIME
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -140,23 +139,15 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
         },
         dameng_types::DmValue::Timestamp(ts) => BindParam {
             type_name: "TIMESTAMP".to_string(),
-            type_code: 12,
+            type_code: 16, // DATETIME
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
             value: Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),
         },
-        dameng_types::DmValue::Decimal(dec) => BindParam {
-            type_name: "DECIMAL".to_string(),
-            type_code: 9,
-            precision: 0,
-            scale: 0,
-            direction: ParameterDirection::Input,
-            value: Some(dec.to_string().into_bytes()),
-        },
         _ => BindParam {
             type_name: "INT".to_string(),
-            type_code: 4,
+            type_code: 7, // INT
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
@@ -169,6 +160,21 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
 enum Stream {
     Tcp(TcpStream),
     Tls(NativeTlsStream<TcpStream>),
+}
+
+impl Stream {
+    /// Force-close the socket so any blocked read fails immediately
+    /// (mirrors the Go driver's context-cancel → connection destruction).
+    fn kill(&self) {
+        match self {
+            Stream::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Stream::Tls(s) => {
+                let _ = s.get_ref().shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
 }
 
 impl Read for Stream {
@@ -246,6 +252,21 @@ pub struct Client {
     pub server_encoding: ServerEncoding,
     /// Whether the server supports the extended LOB format (NewLobFlag).
     pub new_lob_flag: bool,
+    /// Per-operation read deadline. A read that stays blocked past this kills
+    /// the connection (context-cancel semantics of the Go driver).
+    pub read_timeout: Duration,
+    /// Auto-increment/identity value from the most recent INSERT
+    /// (dm_build_334 semantics: rowid@43 when update_count==1, else the
+    /// payload id list).
+    pub last_insert_id: i64,
+    /// OUT-parameter raw values from the most recent CALL (header @32).
+    pub(crate) last_out_params: Vec<Option<Vec<u8>>>,
+    /// Database timezone offset in minutes (LOGIN_RESPONSE header @40).
+    pub db_timezone: i16,
+    /// Negotiated protocol version (STARTUP_RESPONSE @48) — 8.1.2.x = 6.
+    pub server_msg_version: u16,
+    /// Server checksum mode (STARTUP_RESPONSE @45): 0 = XOR, 1 = CRC-32.
+    pub server_crc_mode: u8,
 }
 
 /// Build a DM EXEC(5) frame with the execution options in the header
@@ -260,13 +281,17 @@ fn build_exec_frame_with_opts(
     sql: &str,
 ) -> Vec<u8> {
     let mut opts = [0u8; 44];
-    opts[0] = if auto_commit { 1 } else { 0 }; // autoCommit
-    opts[1] = 1; // 直接执行（参数已文本替换）
-    opts[3] = 1; // exec flag
-    opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
-    // isBdtaRS 保持 0：本部署（DM8 8.1.3.62）下置 1 会触发
-    // 重复执行/唯一约束误报（-6602），与 dm-pure 的抓包结论相反，
-    // 说明该标志语义与服务器版本相关，保守关闭。
+    opts[0] = if auto_commit { 1 } else { 0 }; // autoCommit @20
+    // @21 MUST be 1 on this server build (dm-pure capture, 570592b): with 0,
+    // DML silently no-ops (rc=0, affected=0, no write). The Go driver's EXEC(5)
+    // writes hasResultSet@21 (0 for DML, zq.go:2300) — that semantics does NOT
+    // hold for DM 8.1.2.x EXEC(5); verified live 2026-12-12.
+    opts[1] = 1;
+    opts[3] = 1; // exec flag @23
+    opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows @27..35
+    // result-set-encoding byte @38 (MsgVersion>=3): 1 = SELECT, 0 = DML
+    // (zq.go:2349-2354); both verified live. BDTA stays off.
+    opts[18] = if has_result_set { 1 } else { 0 };
     let mut body = sql.as_bytes().to_vec();
     body.push(0); // null terminator
 
@@ -299,6 +324,12 @@ impl Client {
             isolation_level: IsolationLevel::ReadCommitted,
             server_encoding: ServerEncoding::Gb18030,
             new_lob_flag: false,
+            read_timeout: Duration::from_secs(30),
+            last_insert_id: 0,
+            db_timezone: 0,
+            last_out_params: Vec::new(),
+            server_msg_version: 0,
+            server_crc_mode: 0,
         }
     }
 
@@ -337,14 +368,16 @@ impl Client {
     /// Complete the authentication handshake after stream is established.
     fn authenticate(&mut self, username: &str, password: &str) -> Result<()> {
         self.send_startup()?;
-        let resp = self.read_startup_response()?;
+        let (resp, startup_encoding) = self.read_startup_response()?;
         self.challenge = resp.challenge.to_vec();
         self.state = State::Authenticating;
 
         self.send_login(username, password)?;
-        let login_resp = self.read_login_response()?;
-        // Save server encoding from LOGIN_RESPONSE (1=UTF-8, 2=GB18030)
-        self.server_encoding = ServerEncoding::from_protocol_value(login_resp.encoding);
+        let (login_resp, _login_frame_area) = self.read_login_response()?;
+        // Session encoding comes from the STARTUP response, not the login one.
+        self.server_encoding = startup_encoding;
+        // Database timezone was parsed from the LOGIN_RESPONSE header @40.
+        self.db_timezone = login_resp.db_timezone;
         // Save connection handle (session_id) for subsequent protocol messages
         self.handle = login_resp.session_id;
         if !login_resp.username.is_empty() {
@@ -363,6 +396,7 @@ impl Client {
         let mut client = Self::new(&opts.host, opts.port);
         client.auto_commit = opts.auto_commit;
         client.isolation_level = opts.isolation_level;
+        client.read_timeout = opts.read_timeout;
 
         if let Some(_timeout) = opts.connect_timeout {
             // Apply timeout when creating the TCP stream
@@ -413,7 +447,7 @@ impl Client {
     }
 
     /// Read the server's startup response.
-    fn read_startup_response(&mut self) -> Result<StartupResponse> {
+    fn read_startup_response(&mut self) -> Result<(StartupResponse, ServerEncoding)> {
         let (frame, payload) = self.read_message()?;
         if frame.msg_type != STARTUP_RESPONSE && frame.msg_type != ACK {
             return Err(Error::ConnectionFailed(format!(
@@ -421,20 +455,32 @@ impl Client {
                 frame.msg_type
             )));
         }
-        StartupResponse::from_bytes(&payload, frame.response_code)
-            .map_err(|e| Error::Protocol(e))
+        let resp = StartupResponse::from_wire(&frame.header_area, &payload, frame.response_code)
+            .map_err(|e| Error::Protocol(e))?;
+        // The session encoding is what the SERVER declares in the
+        // STARTUP_RESPONSE header @28 (authoritative source, zq.go:2771).
+        // The LOGIN_RESPONSE payload byte the old code trusted is not an
+        // encoding field per the official layout.
+        self.server_msg_version = resp.msg_version;
+        self.server_crc_mode = resp.crc_mode;
+        Ok((resp, ServerEncoding::from_protocol_value(frame.server_encoding)))
     }
 
     /// Send login credentials to the server.
     fn send_login(&mut self, username: &str, password: &str) -> Result<()> {
         let login = LoginMessage::new(username, password, &self.host);
-        let frame_data = login.encode_frame(&self.challenge, self.isolation_level);
+        // Client timezone in MINUTES east of UTC (zq.go:2060 Dm_build_435=33;
+        // n.go:492 computes it the same way from the local offset)
+        let client_tz: i16 =
+            (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
+        let frame_data = login.encode_frame(&self.challenge, self.isolation_level, client_tz);
         self.write_all(&frame_data)?;
         Ok(())
     }
 
-    /// Read the login response.
-    fn read_login_response(&mut self) -> Result<LoginResponse> {
+    /// Read the login response, returning it together with the frame header's
+    /// reserved area (for DbTimezone @40).
+    fn read_login_response(&mut self) -> Result<(LoginResponse, [u8; 44])> {
         let (frame, payload) = self.read_message()?;
         // Some DM servers respond with ACK(187) instead of LOGIN_RESPONSE(163).
         if frame.msg_type != LOGIN_RESPONSE && frame.msg_type != ACK {
@@ -443,34 +489,32 @@ impl Client {
                 frame.msg_type
             )));
         }
+        // DbTimezone: header @40 i16 (minutes) — zq.go:2143 Dm_build_450.
+        let db_tz = i16::from_le_bytes([frame.header_area[20], frame.header_area[21]]);
         // ACK responses have short payloads — LoginResponse::from_bytes needs >= 0x50 bytes.
         // Fall back to a minimal response built from the frame.
-        LoginResponse::from_bytes(&payload)
-            .or_else(|_| {
-                Ok(LoginResponse {
-                    session_id: frame.handle as u32,
-                    encoding: 1,
-                    server_status: 0,
-                    server_name: String::new(),
-                    username: String::new(),
-                    client_ip: String::new(),
-                    login_datetime: String::new(),
-                    db_name: String::new(),
-                })
-            })
+        let resp = LoginResponse::from_bytes_with_tz(&payload, db_tz).unwrap_or(LoginResponse {
+            session_id: frame.handle as u32,
+            encoding: 1,
+            server_status: 0,
+            server_name: String::new(),
+            username: String::new(),
+            client_ip: String::new(),
+            login_datetime: String::new(),
+            db_name: String::new(),
+            db_timezone: db_tz,
+        });
+        Ok((resp, frame.header_area))
     }
 
-    /// Begin a new transaction by first committing any pending changes,
-    /// then disabling auto-commit on the client side.
-    /// DM server manages transactions implicitly - all operations from connection
-    /// start are in one transaction until COMMIT/ROLLBACK is sent.
+    /// Begin a new transaction: disable auto-commit on the client side.
+    /// No pending work is committed first — in auto-commit mode every
+    /// statement has already been committed, and committing inside an open
+    /// transaction would silently land the caller's partial work (the Go
+    /// driver's beginTx only flips the flag, m.go:340-356).
     pub fn begin(&mut self) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
-        }
-        // Commit any pending changes before starting a new transaction
-        if self.auto_commit {
-            self.do_commit()?;
         }
         self.auto_commit = false;
         Ok(())
@@ -610,34 +654,38 @@ impl Client {
 
     /// Substitute ? placeholders with SQL literal values.
     fn substitute_params(sql: &str, params: &[BindParam]) -> String {
+        // Iterate CHARS, not bytes: pushing raw bytes as chars would widen
+        // every non-ASCII byte into U+0080..U+00FF and corrupt the SQL
+        // (Chinese text is the norm for DM).
         let mut result = String::with_capacity(sql.len() + params.len() * 16);
         let mut pi = 0;
-        for b in sql.bytes() {
-            if b == b'?' && pi < params.len() {
+        for ch in sql.chars() {
+            if ch == '?' && pi < params.len() {
                 let lit = Self::bind_param_literal(&params[pi]);
                 result.push_str(&lit);
                 pi += 1;
             } else {
-                result.push(b as char);
+                result.push(ch);
             }
         }
         result
     }
 
     /// Convert a BindParam to a SQL literal string.
+    /// type_code values are the WIRE codes (dm8/zzn.go).
     fn bind_param_literal(p: &BindParam) -> String {
         match &p.value {
             None => "NULL".to_string(),
             Some(v) => match p.type_code {
-                // BIT
-                1 => format!("{}", v.first().copied().unwrap_or(0)),
-                // VARCHAR, CLOB — quoted (match before numeric range 2..=6)
-                3 | 14 => {
+                // BIT(3)/BOOLEAN(13)
+                3 | 13 => format!("{}", v.first().copied().unwrap_or(0)),
+                // VARCHAR(2)/VARCHAR2(1)/CHAR(0)/CLOB(19) — quoted
+                0 | 1 | 2 | 19 => {
                     let s = String::from_utf8_lossy(v);
                     format!("'{}'", s.replace('\'', "''"))
                 }
-                // Numeric: TINYINT(2)/SMALLINT(6)/INT(4)/BIGINT(5)
-                2 | 6 | 4 | 5 => {
+                // Numeric: TINYINT(5)/SMALLINT(6)/INT(7)/BIGINT(8)/XDEC(24,25)
+                5 | 6 | 7 | 8 | 24 | 25 => {
                     if v.len() <= 8 {
                         let mut buf = [0u8; 8];
                         buf[..v.len()].copy_from_slice(v);
@@ -652,25 +700,27 @@ impl Client {
                         String::from_utf8_lossy(v).to_string()
                     }
                 }
-                // FLOAT(7)/DOUBLE(8)
-                7 | 8 => {
+                // DECIMAL(9) — text form is a valid numeric literal
+                9 => String::from_utf8_lossy(v).to_string(),
+                // REAL(10)/DOUBLE(11)
+                10 | 11 => {
                     if v.len() == 4 {
-                        format!("{}", f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                        let f = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                        if f.is_finite() { format!("{}", f) } else { "NULL".to_string() }
                     } else if v.len() == 8 {
-                        format!("{}", f64::from_le_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]))
+                        let f = f64::from_le_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
+                        if f.is_finite() { format!("{}", f) } else { "NULL".to_string() }
                     } else {
                         String::from_utf8_lossy(v).to_string()
                     }
                 }
-                // DECIMAL (sent as string)
-                9 => String::from_utf8_lossy(v).to_string(),
-                // DATE, TIME, TIMESTAMP — quoted string
-                10 | 11 | 12 => {
+                // DATE(14)/TIME(15)/DATETIME(16)/TZ variants — quoted string
+                14 | 15 | 16 | 22 | 23 | 26 | 27 => {
                     let s = String::from_utf8_lossy(v);
                     format!("'{}'", s.replace('\'', "''"))
                 }
-                // BLOB, VARBINARY — hex
-                13 | 18 => {
+                // BLOB(12)/BINARY(17)/VARBINARY(18) — hex literal
+                12 | 17 | 18 => {
                     let h: String = v.iter().map(|b| format!("{:02x}", b)).collect();
                     format!("0x{}", h)
                 }
@@ -680,6 +730,21 @@ impl Client {
                 }
             },
         }
+    }
+
+    /// ExecuteBatch: the sync client's text-substitution path does not
+    /// support the wire batch protocol — this loops single executes and
+    /// returns per-row affected counts (a.go:401-455 semantics).
+    pub fn execute_batch(
+        &mut self,
+        sql: &str,
+        rows: &[Vec<&dyn dameng_types::ToDmValue>],
+    ) -> Result<Vec<u64>> {
+        let mut counts = Vec::with_capacity(rows.len());
+        for row in rows {
+            counts.push(self.execute_with_params(sql, row)?);
+        }
+        Ok(counts)
     }
 
     /// Core execution: READY → OPTIMIZED_PREPARE_EXEC (OPE(91)) for no params,
@@ -708,16 +773,7 @@ impl Client {
             );
             self.write_all(&frame_bytes)?;
 
-            let rs = match self.read_exec_response(has_result_set) {
-                Ok(r) => r,
-                Err(e) => {
-                    // On DML error, send ROLLBACK to clean up connection state
-                    if !has_result_set {
-                        let _ = self.rollback();
-                    }
-                    return Err(e);
-                }
-            };
+            let rs = self.read_exec_response(has_result_set)?;
 
             if self.auto_commit && !has_result_set {
                 self.do_commit()?;
@@ -725,11 +781,10 @@ impl Client {
             return Ok(rs);
         }
 
-        // With params: use text substitution + OPE(91) no-params path.
+        // With params: use text substitution + no-params path.
         // DM 8.1.3.62 does NOT support OPE(91) with embedded params or BIND_EXEC2
-        // inline data — substitute values into SQL text and use the OPE(91) no-params path.
+        // inline data — substitute values into SQL text and use the no-params path.
         let substituted = Self::substitute_params(sql, params);
-        println!("[DEBUG substituted sql len={}] {}", substituted.len(), substituted);
         self.write_all(&Frame::new(READY, 0, 0).encode())?;
         self.read_message()?;
         let frame_bytes = build_exec_frame_with_opts(
@@ -835,8 +890,13 @@ impl Client {
                 )));
             }
 
-            let fetch_resp =
-                FetchResponse::from_bytes(&payload, self.server_encoding).map_err(|e| Error::Protocol(e))?;
+            let fetch_resp = FetchResponse::from_wire(
+                &frame.header_area,
+                &payload,
+                &all_columns,
+                self.server_encoding,
+            )
+            .map_err(|e| Error::Protocol(e))?;
 
             // Collect columns from first fetch response
             if all_columns.is_empty() && !fetch_resp.columns.is_empty() {
@@ -1042,15 +1102,16 @@ impl Client {
         }
 
         if frame.msg_type == ACK {
-            // OPE(91) SELECT: ACK with inline row data in payload.
-            // For SELECT queries this is the complete response — no trailing messages.
-            // For DML queries there may be trailing messages, handled after parsing.
-            let resp = ExecResponse::from_bytes(&payload, self.server_encoding)?;
-            let mut total = if resp.row_count > 0 {
+            // ACK with inline row data (SELECT) or a DML batch response.
+            let resp = ExecResponse::from_wire(&frame.header_area, &payload, self.server_encoding)?;
+            self.last_insert_id = resp.last_insert_id;
+            self.last_out_params = resp.out_params.clone();
+            let mut total = if resp.col_count == 0 {
+                // DML: affected rows from header @24
+                resp.update_count as u64
+            } else if resp.row_count > 0 {
                 resp.row_count as u64
             } else {
-                // DM server doesn't fill header row_count for OPE(91) SELECT responses,
-                // so derive it from the actual inline row data.
                 resp.rows.len() as u64
             };
             if !has_result_set {
@@ -1069,15 +1130,12 @@ impl Client {
         }
 
         if frame.msg_type == EXEC_RESPONSE || frame.msg_type == 160 {
-            let resp = ExecResponse::from_bytes(&payload, self.server_encoding)?;
+            let resp = ExecResponse::from_wire(&frame.header_area, &payload, self.server_encoding)?;
+            self.last_insert_id = resp.last_insert_id;
+            self.last_out_params = resp.out_params.clone();
 
-            // For BIND_EXEC2 SELECT queries: server returns col_count=0.
-            // Do NOT parse inline data (it's garbage) — let the caller use FETCH.
-            if has_result_set && resp.col_count == 0 && !resp.columns.is_empty() {
-                // This shouldn't happen if guard is correct, but be safe.
-                // Fall through to normal path.
-            } else if has_result_set && resp.col_count == 0 && resp.columns.is_empty() {
-                // BIND_EXEC2 SELECT: no inline data, will be fetched via FETCH.
+            // BIND_EXEC2 SELECT: no inline columns — caller uses FETCH.
+            if has_result_set && resp.col_count == 0 {
                 return Ok(ResultSet::with_data(
                     Vec::new(),
                     Vec::new(),
@@ -1252,8 +1310,13 @@ impl Client {
         }
 
         // Parse FETCH response
-        let fetch_resp = FetchResponse::from_bytes(&payload, self.server_encoding)
-            .map_err(|e| Error::Protocol(e))?;
+        let fetch_resp = FetchResponse::from_wire(
+            &frame.header_area,
+            &payload,
+            &result_set.columns,
+            self.server_encoding,
+        )
+        .map_err(|e| Error::Protocol(e))?;
 
         // Append new rows to the result set
         result_set.rows.extend(fetch_resp.rows);
@@ -1329,6 +1392,8 @@ impl Client {
         use std::io::ErrorKind;
 
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
+        let read_timeout = self.read_timeout;
+        let deadline = std::time::Instant::now() + read_timeout;
         let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + 4096);
 
         // Read header using BytesMut chunk for zero-copy
@@ -1343,6 +1408,16 @@ impl Client {
                 match stream.read(&mut dst[..cap]) {
                     Ok(n) => break n,
                     Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(35) => {
+                        // Mirror the Go driver's context-cancel semantics: once
+                        // past the deadline, destroy the connection — a silent
+                        // server must not spin this loop forever.
+                        if std::time::Instant::now() >= deadline {
+                            stream.kill();
+                            self.state = State::Closed;
+                            return Err(Error::Timeout(format!(
+                                "read timed out after {read_timeout:?} (connection closed)"
+                            )));
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         continue;
                     }
@@ -1371,6 +1446,13 @@ impl Client {
                 match stream.read(&mut dst[..cap]) {
                     Ok(n) => break n,
                     Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(35) => {
+                        if std::time::Instant::now() >= deadline {
+                            stream.kill();
+                            self.state = State::Closed;
+                            return Err(Error::Timeout(format!(
+                                "read timed out after {read_timeout:?} (connection closed)"
+                            )));
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         continue;
                     }
@@ -1434,17 +1516,29 @@ impl Client {
     /// # Returns
     /// A vector of `(type_code, raw_bytes)` tuples, one per output parameter,
     /// in the same order as the input parameters. Empty byte vectors indicate NULL.
+    /// Collect OUT/INOUT parameter values from the most recent CALL response
+    /// (execRetInfo @32 count + payload tail, zq.go:1357-1392), decoded per
+    /// the parameter's wire type code. Falls back to the caller's input value
+    /// bytes when the server returned nothing for a slot.
     pub fn read_output_params(&self, params: &[BindParam]) -> Vec<(i32, Vec<u8>)> {
-        params.iter()
-            .filter(|p| {
+        let mut out_slots = params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
                 p.direction == dameng_protocol::message::bind::ParameterDirection::Output
                     || p.direction == dameng_protocol::message::bind::ParameterDirection::InputOutput
-            })
-            .map(|p| {
-                let raw = p.value.clone().unwrap_or_default();
-                (p.type_code, raw)
-            })
-            .collect()
+            });
+        let mut result = Vec::new();
+        for raw in &self.last_out_params {
+            let Some((_i, p)) = out_slots.next() else { break };
+            let type_code = p.type_code;
+            let value = match raw {
+                Some(bytes) if !bytes.is_empty() => bytes.clone(),
+                _ => p.value.clone().unwrap_or_default(),
+            };
+            result.push((type_code, value));
+        }
+        result
     }
 
     /// Read the full content of a LOB (CLOB/BLOB) identified by a locator.
@@ -1463,7 +1557,10 @@ impl Client {
             return Err(Error::NotConnected);
         }
 
-        // Step 1: Get LOB length via LOBGETLEN (msg_type=31)
+        // Step 1: Get LOB length via LOBGETLEN (msg 29 — zq.go:1895-1928).
+        // The old constant 31 was LOBTRUNCATE on the server and the payload
+        // was a malformed truncate command: every off-row read broke the
+        // connection (and risked destroying the LOB).
         let getlen_msg = LobGetLenMessage::new(locator.clone());
         let getlen_payload = getlen_msg.encode_payload(self.new_lob_flag);
         self.write_all(&build_message(LOB_GETLEN, self.handle, &getlen_payload))?;
@@ -1481,29 +1578,20 @@ impl Client {
             return Ok(vec![]);
         }
 
-        // Apply new_blob_id from server if provided (matching Go driver)
-        let mut cur_locator = locator.clone();
-        if let Some(new_id) = getlen_resp.new_blob_id {
-            // Update blob_id in the raw NBLOB_HEAD (offset 1, 8 bytes)
-            if cur_locator.raw.len() >= 9 {
-                cur_locator.raw[1..9].copy_from_slice(&new_id.to_le_bytes());
-            }
-        }
-        cur_locator.init_cursor();
-
-        // Step 2: Read LOB data in chunks via LOBREAD (msg_type=32)
-        // Max chunk: 16384 bytes for BLOB, 8192 chars for CLOB
-        let max_chunk = if locator.is_clob { 8192 } else { 16384 };
+        // Step 2: Read LOB data in chunks via LOBREAD (msg 32; layout verified
+        // byte-for-byte against zq.go:1839-1912).
+        // Go chunk sizes: BLOB 32000 bytes (Dm_build_128), CLOB 16000 chars.
+        let max_chunk = if locator.is_clob { 16000 } else { 32000 };
 
         let mut result = Vec::with_capacity(total_len);
         let mut position: i32 = 0;
+        let mut cur_locator = locator.clone();
         cur_locator.init_cursor();
 
         while (position as usize) < total_len {
             let remaining = total_len - position as usize;
             let chunk_size = std::cmp::min(remaining, max_chunk) as i32;
 
-            // Send LOBREAD
             let read_msg =
                 LobReadMessage::new(cur_locator.clone(), position, chunk_size, self.new_lob_flag);
             let read_payload = read_msg.encode_payload();
@@ -1521,16 +1609,23 @@ impl Client {
                 break;
             }
 
-            result.extend_from_slice(&read_resp.data);
-
-            // For CLOB: advance by character count (charLen if available)
-            if locator.is_clob && read_resp.char_len > 0 {
-                position += read_resp.char_len as i32;
+            // For CLOB: each chunk is text in the server encoding — decode it
+            // (a.go:655) and advance by the character count the server reports
+            // (or the decoded rune count). For BLOB: raw bytes, byte advance.
+            if locator.is_clob {
+                let decoded = decode_from_server(self.server_encoding, &read_resp.data);
+                result.extend_from_slice(decoded.as_bytes());
+                let chars = decoded.chars().count() as i32;
+                position += if read_resp.char_len > 0 {
+                    read_resp.char_len as i32
+                } else {
+                    chars
+                };
             } else {
+                result.extend_from_slice(&read_resp.data);
                 position += read_resp.data.len() as i32;
             }
 
-            // Update cursor state from response for next LOBREAD
             cur_locator.update_cursor(read_resp.cur_file_id, read_resp.cur_page_no, read_resp.total_offset);
 
             if read_resp.read_over {
@@ -1541,27 +1636,14 @@ impl Client {
         Ok(result)
     }
 
-    /// Free a LOB locator on the server via LOBFREE (msg_type=29).
+    /// [DEPRECATED] Free a LOB locator on the server.
     ///
-    /// After reading a LOB's data, this releases the server-side LOB handle.
-    /// This is especially important for long-lived connections where LOB
-    /// handles could accumulate on the server.
-    pub fn free_lob(&mut self, locator: &dameng_types::LobLocator) -> Result<()> {
-        if !matches!(self.state, State::Ready) {
-            return Err(Error::NotConnected);
-        }
-
-        let free_msg = LobFreeMessage::new(locator.clone());
-        let free_payload = free_msg.encode_payload(self.new_lob_flag);
-        self.write_all(&build_message(LOB_FREE, self.handle, &free_payload))?;
-        let (free_frame, _) = self.read_message()?;
-        if free_frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "LOBFREE failed: code={} type={}",
-                free_frame.response_code, free_frame.msg_type
-            )));
-        }
-
+    /// No LOBFREE message exists in the official DM protocol (server-side LOB
+    /// state is reclaimed per transaction/session, zn.go:127). The old
+    /// implementation sent opcode 29 which is LOBGETLEN — a wasted round-trip.
+    /// Kept as a no-op for API compatibility.
+    #[deprecated(note = "no LOBFREE opcode exists in the DM protocol; server reclaims LOB state per transaction/session")]
+    pub fn free_lob(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
         Ok(())
     }
 }
@@ -1596,6 +1678,30 @@ mod tests {
         assert_eq!(client.host, "localhost");
         assert_eq!(client.port, 5236);
         assert_eq!(client.state, State::Closed);
+    }
+
+    /// This server build requires @21 = 1 for EXEC(5) (dm-pure capture +
+    /// live verification 2026-12-12): with 0, DML silently no-ops. This
+    /// DEVIATES from the Go driver's hasResultSet@21 semantics (zq.go:2300) —
+    /// documented server-version difference.
+    #[test]
+    fn exec5_opts_byte21_is_one_for_this_server_build() {
+        let dml = build_exec_frame_with_opts(0, true, false, "INSERT INTO t VALUES (1)");
+        assert_eq!(dml[21], 1, "@21 must be 1: DM 8.1.2.x silently drops DML when 0");
+
+        let select = build_exec_frame_with_opts(0, true, true, "SELECT 1 FROM DUAL");
+        assert_eq!(select[21], 1, "@21 must be 1");
+    }
+
+    /// Result-set-encoding byte @38 follows the statement type
+    /// (1 = SELECT / 0 = DML, zq.go:2349-2354); both verified live.
+    #[test]
+    fn exec5_rs_encoding_byte_at_38() {
+        let select = build_exec_frame_with_opts(0, true, true, "SELECT 1 FROM DUAL");
+        assert_eq!(select[38], 1, "rs encoding byte must be 1 for SELECT (MsgVersion>=3)");
+
+        let dml = build_exec_frame_with_opts(0, true, false, "DELETE FROM t");
+        assert_eq!(dml[38], 0, "rs encoding byte must be 0 for DML");
     }
 
     #[test]

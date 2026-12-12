@@ -89,6 +89,18 @@ pub struct StartupResponse {
     pub response_code: i32,
     /// Session ID from server.
     pub session_id: u32,
+    /// Server demands SSL (header @20 != 0) — zq.go:2776.
+    pub ssl_required: bool,
+    /// Negotiated compression (header @32) — 0 = none.
+    pub compress: i32,
+    /// Crypto/encryption mode (header @40, zq.go:2827).
+    pub crypto_mode: i32,
+    /// Checksum mode (header @45, zq.go:2820 dm_build_1354): 0 = XOR @19,
+    /// 1 = CRC-32 trailer. This client implements XOR only.
+    pub crc_mode: u8,
+    /// Negotiated protocol version (header @48, zq.go:2778) — 8.1.2.x
+    /// reports 6 (< 8: responses carry the legacy rowid/lastInsertId tail).
+    pub msg_version: u16,
 }
 
 impl StartupResponse {
@@ -116,6 +128,11 @@ impl StartupResponse {
                 encryption_key: vec![],
                 response_code,
                 session_id: 0,
+                ssl_required: false,
+                compress: 0,
+                crypto_mode: 0,
+                crc_mode: 0,
+                msg_version: 0,
             });
         }
 
@@ -174,7 +191,31 @@ impl StartupResponse {
             encryption_key,
             response_code,
             session_id,
+            ssl_required: false,
+            compress: 0,
+            crypto_mode: 0,
+            crc_mode: 0,
+            msg_version: 0,
         })
+    }
+
+    /// Parse the negotiation fields from the frame header's reserved area
+    /// (bytes 20-63) and overlay them onto a payload-parsed response
+    /// (zq.go:2756-2829). Use this instead of `from_bytes` in the client.
+    pub fn from_wire(header_area: &[u8], payload: &[u8], response_code: i32) -> Result<Self> {
+        if header_area.len() < 44 {
+            return Err(crate::error::Error::Incomplete);
+        }
+        let rd_i32 = |off: usize| -> i32 {
+            i32::from_le_bytes(header_area[off..off + 4].try_into().unwrap())
+        };
+        let mut resp = Self::from_bytes(payload, response_code)?;
+        resp.ssl_required = rd_i32(0) != 0; // @20
+        resp.compress = rd_i32(12); // @32
+        resp.crypto_mode = rd_i32(20); // @40
+        resp.crc_mode = header_area[25]; // @45
+        resp.msg_version = u16::from_le_bytes(header_area[28..30].try_into().unwrap()); // @48
+        Ok(resp)
     }
 }
 

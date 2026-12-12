@@ -97,7 +97,12 @@ impl LoginMessage {
     ///   fails with error -6506 "试图在只读事务中修改数据".
     /// - offset 28: locale (i32 LE)
     /// - offset 32: session read-only flag (byte)
-    pub fn encode_frame(&self, challenge: &[u8], iso_level: IsolationLevel) -> Vec<u8> {
+    pub fn encode_frame(
+        &self,
+        challenge: &[u8],
+        iso_level: IsolationLevel,
+        client_tz_minutes: i16,
+    ) -> Vec<u8> {
         let payload = self.encode_payload(challenge);
         let mut frame = vec![0u8; FRAME_HEADER_SIZE];
 
@@ -109,6 +114,9 @@ impl LoginMessage {
         frame[24..28].copy_from_slice(&iso_level.to_protocol_value().to_le_bytes());
         // Offset 32: session read-only flag = 0 (read-write)
         frame[32] = 0;
+        // Offset 33: client local timezone in MINUTES (i16 LE) — zq.go:2060
+        // (Dm_build_435 = 33); the server uses it as the session timezone.
+        frame[33..35].copy_from_slice(&client_tz_minutes.to_le_bytes());
 
         // XOR checksum over bytes 0-18 at offset 19
         let mut cs: u8 = 0;
@@ -150,9 +158,19 @@ pub struct LoginResponse {
     pub client_ip: String,
     pub login_datetime: String,
     pub db_name: String,
+    /// Database timezone offset in minutes (LOGIN_RESPONSE header @40 i16,
+    /// zq.go:2143 Dm_build_450). 0 = server runs in UTC.
+    pub db_timezone: i16,
 }
 
 impl LoginResponse {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bytes_with_tz(data: &[u8], db_timezone: i16) -> Result<Self> {
+        let mut r = Self::from_bytes(data)?;
+        r.db_timezone = db_timezone;
+        Ok(r)
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         if data.len() < 0x50 {
             return Err(crate::error::Error::Incomplete);
@@ -252,6 +270,7 @@ impl LoginResponse {
             client_ip,
             login_datetime,
             db_name,
+            db_timezone: 0, // filled by from_bytes_with_tz from the frame header
         })
     }
 }
@@ -338,7 +357,7 @@ mod tests {
         // Level 0 (Read Uncommitted) makes DM sessions read-only -> DML fails
         // with -6506, so the login frame must carry the client's level.
         let login = LoginMessage::new("SYSDBA", "SYSDBA", "localhost");
-        let frame = login.encode_frame(&[], IsolationLevel::ReadCommitted);
+        let frame = login.encode_frame(&[], IsolationLevel::ReadCommitted, 480); // +08:00
 
         assert_eq!(frame[4], crate::message::LOGIN);
         let body_len = i32::from_le_bytes([frame[6], frame[7], frame[8], frame[9]]);
@@ -346,6 +365,8 @@ mod tests {
         let level = i32::from_le_bytes([frame[24], frame[25], frame[26], frame[27]]);
         assert_eq!(level, 1); // ReadCommitted
         assert_eq!(frame[32], 0); // session read-write flag
+        let tz = i16::from_le_bytes([frame[33], frame[34]]);
+        assert_eq!(tz, 480, "client timezone minutes must land at header @33");
 
         // Checksum over bytes 0-18 must validate at offset 19
         let mut cs: u8 = 0;
@@ -354,7 +375,7 @@ mod tests {
         }
         assert_eq!(cs, frame[19]);
 
-        let serializable = login.encode_frame(&[], IsolationLevel::Serializable);
+        let serializable = login.encode_frame(&[], IsolationLevel::Serializable, 480);
         let level = i32::from_le_bytes([
             serializable[24],
             serializable[25],
